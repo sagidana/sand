@@ -368,7 +368,7 @@ print(msg, got, s, k, mode)'
     expect "fd passing to an ip socket is refused" 1 "*not supported*" \
         --net host --allow :$PORT python3 -c "import socket, array; t=socket.socket(); t.connect(('127.0.0.1', $PORT)); t.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [0]))])"
 
-    # names: localhost comes from /etc/hosts, so no network is needed
+    # names: nothing here looks a name up, so a name rule learns nothing
     NS=$(awk '/^[[:space:]]*nameserver/ { print $2; exit }' /etc/resolv.conf)
     NS=${NS:-127.0.0.1}
     FAM=AF_INET
@@ -378,16 +378,12 @@ print(msg, got, s, k, mode)'
 ok" \
         --learn net python3 -c "import socket; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); q=b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01'; u.sendto(q, ('$NS', 53)); u.sendto(q, ('$NS', 53)); print('ok')"
     nonblocking='import socket, select, sys; s=socket.socket(); s.setblocking(False); r=s.connect_ex(("127.0.0.1", int(sys.argv[1]))); print(r); select.select([], [s], [], 3); print(s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))'
-    expect "a name rule resolves through /etc/hosts" 0 "connected" \
+    expect "a name the command never looked up stays closed" 1 "*blocked connection to 127.0.0.1 port $PORT (no allow rule or allowed name matches)*unreachable*" \
         --net host --allow localhost:$PORT bash -c "$connect"
     expect "a name rule on another port blocks" 1 "*blocked connection to 127.0.0.1 port $PORT (no allow rule or allowed name matches)*unreachable*" \
         --net host --allow localhost:1 bash -c "$connect"
-    expect "the second connect is judged from the table" 0 "connected*again" \
-        --net host --allow localhost:$PORT bash -c "$connect && exec 4<>/dev/tcp/127.0.0.1/$PORT && echo again"
-    expect "block by name" 1 "*blocked connection to 127.0.0.1 port $PORT (block localhost)*unreachable*" \
+    expect "a block by name never looked up passes" 0 "connected" \
         --net host --block localhost bash -c "$connect"
-    expect "block by name on another port passes" 0 "connected" \
-        --net host --block localhost:1 bash -c "$connect"
     expect "a blocked address names the block rule" 1 "*blocked connection to 127.0.0.1 port $PORT (block 127.0.0.0/8)*" \
         --net host --block 127.0.0.0/8 bash -c "$connect"
     expect "a blocked address says no allow rule matched" 1 "*blocked connection to 127.0.0.1 port $PORT (no allow rule matches)*" \
@@ -396,8 +392,6 @@ ok" \
         --net host --allow localhost:1 python3 -c "import socket; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); print(u.sendto(b'x', ('$NS', 53)))"
     expect "and to no other port" 1 "*blocked connection to $NS port 54*" \
         --net host --allow localhost:1 python3 -c "import socket; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); print(u.sendto(b'x', ('$NS', 54)))"
-    expect "a non-blocking connect is judged by name too" 0 "115*0" \
-        --net host --allow localhost:$PORT python3 -c "$nonblocking" $PORT
     expect "a non-blocking connect is blocked by name too" 0 "*blocked connection*101*" \
         --net host --allow localhost:1 python3 -c "$nonblocking" $PORT
     expect "src: rules take no names" 1 "*take addresses, not names*" \
@@ -415,7 +409,8 @@ fi
 if command -v unshare >/dev/null && command -v python3 >/dev/null && unshare -Urmn true 2>/dev/null; then
     cat > "$T/dns.py" <<'PY'
 # Runs inside `unshare -Urmn`: brings loopback up, serves DNS on
-# 127.0.0.1:53 answering web/api/other.example.test with 127.0.0.2/3/4, points
+# 127.0.0.1:53, UDP and TCP, answering web/api/other.example.test with
+# 127.0.0.2/3/4, points
 # /etc/resolv.conf there, starts a listener, and runs sand with the
 # given arguments, PORT standing for the listener's port.
 import ctypes, fcntl, os, socket, struct, subprocess, sys, threading
@@ -435,36 +430,96 @@ if libc.mount(resolv.encode(), b"/etc/resolv.conf", None, 4096, None) != 0:
 dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 dns.bind(("127.0.0.1", 53))
 
+def answer(q):
+    off = 12
+    labels = []
+    while q[off] != 0:
+        n = q[off]
+        labels.append(q[off + 1:off + 1 + n].decode())
+        off += 1 + n
+    off += 1
+    qtype = struct.unpack("!H", q[off:off + 2])[0]
+    name = ".".join(labels).lower()
+    question = q[12:off + 4]
+    answers = b""
+    count = 0
+    rcode = 0
+    hosts = {"web.example.test": "127.0.0.2", "api.example.test": "127.0.0.3", "other.example.test": "127.0.0.4"}
+    if name not in hosts:
+        rcode = 3
+    elif qtype == 1:
+        answers = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(hosts[name])
+        count = 1
+    header = q[0:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, count, 0, 0)
+    return header + question + answers
+
 def serve():
     while True:
-        q, peer = dns.recvfrom(512)
-        off = 12
-        labels = []
-        while q[off] != 0:
-            n = q[off]
-            labels.append(q[off + 1:off + 1 + n].decode())
-            off += 1 + n
-        off += 1
-        qtype = struct.unpack("!H", q[off:off + 2])[0]
-        name = ".".join(labels)
-        question = q[12:off + 4]
-        answers = b""
-        count = 0
-        rcode = 0
-        hosts = {"web.example.test": "127.0.0.2", "api.example.test": "127.0.0.3", "other.example.test": "127.0.0.4"}
-        if name not in hosts:
-            rcode = 3
-        elif qtype == 1:
-            answers = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(hosts[name])
-            count = 1
-        header = q[0:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, count, 0, 0)
-        dns.sendto(header + question + answers, peer)
+        q, peer = dns.recvfrom(4096)
+        try:
+            dns.sendto(answer(q), peer)
+        except Exception:
+            pass
 
+def read_exactly(c, n):
+    data = b""
+    while len(data) < n:
+        piece = c.recv(n - len(data))
+        if not piece:
+            return None
+        data += piece
+    return data
+
+def serve_tcp_one(c):
+    try:
+        while True:
+            head = read_exactly(c, 2)
+            if head is None:
+                break
+            q = read_exactly(c, struct.unpack("!H", head)[0])
+            if q is None:
+                break
+            a = answer(q)
+            c.sendall(struct.pack("!H", len(a)) + a)
+    except Exception:
+        pass
+    c.close()
+
+def serve_tcp():
+    while True:
+        c, peer = dns_tcp.accept()
+        threading.Thread(target=serve_tcp_one, args=(c,), daemon=True).start()
+
+# The listener answers any connection as a web server would, once it
+# has a request or has waited a moment for one.
+def greet(c):
+    try:
+        c.settimeout(1)
+        try:
+            c.recv(4096)
+        except socket.timeout:
+            pass
+        c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello\n")
+    except Exception:
+        pass
+    c.close()
+
+def listen():
+    while True:
+        c, peer = lis.accept()
+        threading.Thread(target=greet, args=(c,), daemon=True).start()
+
+dns_tcp = socket.socket()
+dns_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+dns_tcp.bind(("127.0.0.1", 53))
+dns_tcp.listen()
 threading.Thread(target=serve, daemon=True).start()
+threading.Thread(target=serve_tcp, daemon=True).start()
 
 lis = socket.socket()
 lis.bind(("0.0.0.0", 0))
 lis.listen()
+threading.Thread(target=listen, daemon=True).start()
 port = str(lis.getsockname()[1])
 args = [a.replace("PORT", port) for a in sys.argv[2:]]
 r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -477,15 +532,30 @@ PY
         shift 3
         selected "$name" || return 0
         : > "$SAND_LOG"
-        out=$(cd "$WORK" && unshare -Urmn python3 "$T/dns.py" "$T/resolv.conf" "$SAND" "$@" 2>&1)
+        out=$(cd "$WORK" && timeout 60 unshare -Urmn python3 "$T/dns.py" "$T/resolv.conf" "$SAND" "$@" 2>&1)
         status=$?
         log=$(cat "$SAND_LOG")
         [ -n "$log" ] && out=$log$'\n'$out
         verify "$name" "$want" "$pattern"
     }
     conn='import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2]))); print("connected")'
-    dns_case "a name seen in a lookup is resolved on the miss" 0 "connected" \
+    nbname='import socket, select, sys; a=[x for x in socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), 0, socket.SOCK_STREAM) if x[0] == socket.AF_INET][0][4]; s=socket.socket(); s.setblocking(False); r=s.connect_ex(a); print(r); select.select([], [s], [], 3); print(s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))'
+    dns_case "a name the command looks up opens its addresses" 0 "connected" \
         --net host --allow web.example.test:PORT python3 -c "$conn" web.example.test PORT
+    dns_case "the second connect is judged from the table" 0 "connected*connected" \
+        --net host --allow web.example.test:PORT python3 -c "$conn; $conn" web.example.test PORT
+    dns_case "a name on another port blocks" 1 "*blocked connection to 127.0.0.2 port * (no allow rule or allowed name matches)*" \
+        --net host --allow web.example.test:1 python3 -c "$conn" web.example.test PORT
+    dns_case "an allowed name's address is closed until the name is looked up" 1 "*blocked connection to 127.0.0.2 port * (no allow rule or allowed name matches)*" \
+        --net host --allow web.example.test:PORT python3 -c "$conn" 127.0.0.2 PORT
+    dns_case "looking up another name does not open an allowed one" 1 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+        --net host --allow web.example.test:PORT python3 -c "$conn" api.example.test PORT
+    dns_case "block by name" 1 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
+        --net host --block web.example.test python3 -c "$conn" web.example.test PORT
+    dns_case "block by name on another port passes" 0 "connected" \
+        --net host --block web.example.test:1 python3 -c "$conn" web.example.test PORT
+    dns_case "a non-blocking connect is judged by name too" 0 "115*0" \
+        --net host --allow web.example.test:PORT python3 -c "$nbname" web.example.test PORT
     dns_case "*.NAME learns from lookups" 0 "connected" \
         --net host --allow '*.example.test:PORT' python3 -c "$conn" web.example.test PORT
     dns_case "a lookup no rule covers is announced" 1 "*lookup of web.example.test matches no rule*blocked connection to 127.0.0.2*" \
@@ -494,6 +564,198 @@ PY
         --net host --allow '*.example.test:PORT' --block web.example.test python3 -c "$conn" web.example.test PORT
     dns_case "block below a wildcard leaves the rest" 0 "connected" \
         --net host --allow '*.example.test:PORT' --block web.example.test python3 -c "$conn" api.example.test PORT
+
+    # The ways a program can ask: each one has to be seen by the
+    # forwarder for the name rule to open the address.
+    query='import socket, struct, sys
+def ask(name, tcp=False, named=False):
+    q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00\x00\x01\x00\x01"
+    ns = ("127.0.0.1", 53)
+    if tcp:
+        s = socket.create_connection(ns)
+        s.sendall(struct.pack("!H", len(q)) + q)
+        a = s.recv(4096)[2:]
+    elif named:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(5)
+        s.sendto(q, ns)
+        a, peer = s.recvfrom(4096)
+        assert peer == ns, peer
+    else:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(5)
+        s.connect(ns)
+        s.send(q)
+        a = s.recv(4096)
+    return socket.inet_ntoa(a[-4:])
+how = sys.argv[1]
+ip = ask(sys.argv[2], tcp=(how == "tcp"), named=(how == "named"))
+socket.create_connection((ip, int(sys.argv[3])))
+print("connected", ip)'
+    dns_case "a query written on a connected socket is seen" 0 "connected 127.0.0.2" \
+        --net host --allow web.example.test:PORT python3 -c "$query" plain web.example.test PORT
+    dns_case "a query sent with an address is seen" 0 "connected 127.0.0.2" \
+        --net host --allow web.example.test:PORT python3 -c "$query" named web.example.test PORT
+    dns_case "a query over TCP is seen" 0 "connected 127.0.0.2" \
+        --net host --allow web.example.test:PORT python3 -c "$query" tcp web.example.test PORT
+    dns_case "*.NAME learns from a query on a connected socket" 0 "connected 127.0.0.3" \
+        --net host --allow '*.example.test:PORT' python3 -c "$query" plain api.example.test PORT
+    dns_case "a query for another name opens nothing" 1 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+        --net host --allow web.example.test:PORT python3 -c "$query" plain api.example.test PORT
+    dns_case "block by name after a query on a connected socket" 1 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
+        --net host --block web.example.test python3 -c "$query" plain web.example.test PORT
+    dns_case "--learn net logs a lookup on a connected socket" 0 "*lookup of web.example.test
+*connected 127.0.0.2" \
+        --learn net python3 -c "$query" plain web.example.test PORT
+    dns_case "--learn net logs a lookup over TCP" 0 "*lookup of web.example.test
+*connected 127.0.0.2" \
+        --learn net python3 -c "$query" tcp web.example.test PORT
+
+    # The common stacks, each with its own resolver habits, under the
+    # same rule: the name they look up is the one they may reach, and a
+    # name next to it stays closed.
+    # stack_case TOOL NAME STATUS PATTERN COMMAND...: skipped without TOOL.
+    stack_case() {
+        local tool=$1 name=$2
+        shift 2
+        selected "$name" || return 0
+        if ! command -v "$tool" >/dev/null; then
+            skipped "$name" "$tool not found"
+            return 0
+        fi
+        dns_case "$name" "$@"
+    }
+    allow=(--net host --allow web.example.test:PORT)
+    url=http://web.example.test:PORT/
+    other=http://api.example.test:PORT/
+    stack_case curl "curl reaches an allowed name" 0 "hello" \
+        "${allow[@]}" curl -sS --max-time 10 $url
+    stack_case curl "curl -4 reaches an allowed name" 0 "hello" \
+        "${allow[@]}" curl -4 -sS --max-time 10 $url
+    stack_case curl "curl is kept from another name" 7 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+        "${allow[@]}" curl -sS --max-time 10 $other
+    stack_case curl "curl is blocked from a blocked name" 7 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
+        --net host --block web.example.test curl -sS --max-time 10 $url
+    stack_case wget "wget reaches an allowed name" 0 "hello" \
+        "${allow[@]}" wget -q -T 10 -t 1 -O - $url
+    stack_case nc "nc reaches an allowed name" 0 "*" \
+        "${allow[@]}" nc -z -w 10 web.example.test PORT
+    stack_case nc "nc is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+        "${allow[@]}" nc -z -w 10 api.example.test PORT
+    stack_case bash "bash /dev/tcp reaches an allowed name" 0 "connected" \
+        "${allow[@]}" bash -c 'exec 3<>/dev/tcp/web.example.test/PORT && echo connected'
+    stack_case dig "dig, then a connect to its answer" 0 "connected" \
+        "${allow[@]}" bash -c 'ip=$(dig +short +tries=1 +time=5 web.example.test A | head -n 1) && exec 3<>/dev/tcp/$ip/PORT && echo connected'
+    stack_case dig "dig over TCP, then a connect to its answer" 0 "connected" \
+        "${allow[@]}" bash -c 'ip=$(dig +tcp +short +tries=1 +time=5 web.example.test A | head -n 1) && exec 3<>/dev/tcp/$ip/PORT && echo connected'
+    stack_case getent "getent, then a connect to its answer" 0 "connected" \
+        "${allow[@]}" bash -c 'ip=$(getent ahosts web.example.test | head -n 1 | cut -d" " -f1) && exec 3<>/dev/tcp/$ip/PORT && echo connected'
+    stack_case python3 "python urllib reaches an allowed name" 0 "hello" \
+        "${allow[@]}" python3 -c 'import sys, urllib.request; sys.stdout.write(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())' $url
+    stack_case python3 "python asyncio reaches an allowed name" 0 "connected" \
+        "${allow[@]}" python3 -c 'import asyncio, sys
+async def main():
+    await asyncio.wait_for(asyncio.open_connection(sys.argv[1], int(sys.argv[2])), 10)
+    print("connected")
+asyncio.run(main())' web.example.test PORT
+    stack_case python3 "python is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+        "${allow[@]}" python3 -c "$conn" api.example.test PORT
+    stack_case perl "perl reaches an allowed name" 0 "connected" \
+        "${allow[@]}" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(PeerAddr => $ARGV[0], PeerPort => $ARGV[1], Timeout => 10) or die "$@\n"; print "connected\n"' web.example.test PORT
+    stack_case node "node net.connect reaches an allowed name" 0 "connected" \
+        "${allow[@]}" node -e 'const s = require("net").connect(+process.argv[2], process.argv[1], () => { console.log("connected"); process.exit(0); }); s.on("error", e => { console.log(e.code); process.exit(1); }); setTimeout(() => process.exit(2), 10000);' web.example.test PORT
+    stack_case node "node dns.resolve4 (c-ares), then a connect" 0 "connected" \
+        "${allow[@]}" node -e 'require("dns").resolve4(process.argv[1], (e, a) => { if (e) { console.log(e.code); process.exit(1); } const s = require("net").connect(+process.argv[2], a[0], () => { console.log("connected"); process.exit(0); }); s.on("error", e => { console.log(e.code); process.exit(1); }); }); setTimeout(() => process.exit(2), 10000);' web.example.test PORT
+    stack_case node "node fetch reaches an allowed name" 0 "hello" \
+        "${allow[@]}" node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(10000) }).then(r => r.text()).then(t => { process.stdout.write(t); process.exit(0); }, e => { console.log(String(e.cause || e)); process.exit(1); });' $url
+    stack_case node "node is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+        "${allow[@]}" node -e 'const s = require("net").connect(+process.argv[2], process.argv[1], () => { console.log("connected"); process.exit(0); }); s.on("error", e => { console.log(e.code); process.exit(1); }); setTimeout(() => process.exit(2), 10000);' api.example.test PORT
+    cat > "$WORK/Reach.java" <<'JAVA'
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+
+public class Reach {
+    public static void main(String[] args) throws Exception {
+        if (args[0].equals("socket")) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress(args[1], Integer.parseInt(args[2])), 10000);
+                System.out.println("connected");
+            }
+            return;
+        }
+        HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(10)).build();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(args[1])).timeout(Duration.ofSeconds(10)).build();
+        System.out.print(client.send(request, HttpResponse.BodyHandlers.ofString()).body());
+    }
+}
+JAVA
+    stack_case java "java Socket reaches an allowed name" 0 "connected" \
+        "${allow[@]}" java -XX:-UsePerfData Reach.java socket web.example.test PORT
+    stack_case java "java HttpClient reaches an allowed name" 0 "hello" \
+        "${allow[@]}" java -XX:-UsePerfData Reach.java http $url
+    stack_case java "java is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+        "${allow[@]}" java -XX:-UsePerfData Reach.java socket api.example.test PORT
+    rm -f "$WORK/Reach.java"
+    # Go: its own resolver writes the query on a connected socket; with
+    # cgo it asks libc. Built here, run inside.
+    if command -v go >/dev/null; then
+        mkdir -p "$T/go"
+        cat > "$T/go/main.go" <<'GO'
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	if os.Args[1] == "dial" {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(os.Args[2], os.Args[3]), 10*time.Second)
+		if err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		c.Close()
+		fmt.Println("connected")
+		return
+	}
+	client := http.Client{Timeout: 10 * time.Second}
+	r, err := client.Get(os.Args[2])
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	body, _ := io.ReadAll(r.Body)
+	fmt.Print(string(body))
+}
+GO
+        printf 'module reach
+
+go 1.18
+' > "$T/go/go.mod"
+        if (cd "$T/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$T/gocache go build -o "$WORK/reach" . 2>/dev/null); then
+            stack_case go "go's own resolver reaches an allowed name" 0 "connected" \
+                "${allow[@]}" ./reach dial web.example.test PORT
+            stack_case go "go net/http reaches an allowed name" 0 "hello" \
+                "${allow[@]}" ./reach get $url
+            stack_case go "go is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+                "${allow[@]}" ./reach dial api.example.test PORT
+            rm -f "$WORK/reach"
+        else
+            skipped "go cases" "go build failed"
+        fi
+    else
+        skipped "go cases" "go not found"
+    fi
 else
     skipped "lookup cases" "unshare -Urmn not available"
 fi

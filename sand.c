@@ -20,10 +20,10 @@
  * connect on a blocking socket or a send into a full buffer, is done by
  * a short-lived child of init, so one hung peer does not hold up every
  * other socket, the reaping and the stop relay. A rule written as a
- * name stands for the addresses the name resolves to: init resolves
- * names itself, in a worker, and keeps the answers in a table; the
- * names the command asks a resolver for are read out of the queries it
- * sends, which is how a *.NAME rule learns what to resolve.
+ * name stands for the addresses the command is told the name has: a
+ * connect to a nameserver is made to a forwarder in init instead, which
+ * passes queries and answers on and keeps the addresses of every name
+ * a rule covers in a table. Sand looks nothing up on its own.
  *
  * Process layout:
  *   sand (host)  ->  init (pid 1 in the sandbox)  ->  command
@@ -181,21 +181,18 @@ static int filtered(void)
     return rule_count > 0 || learn_mode;
 }
 
-/* What init knows about names. Name rules are judged by the table of
- * learned addresses, one entry per rule and address, which expires so
- * a name that moves is followed. Recent names are what the command has
- * asked a resolver for; a miss on an address resolves them again, so a
- * *.NAME rule gets its addresses from the names the command used. A
- * checked address is one whose miss was resolved already, valid until
- * a new name comes in (the generation) or it expires. Workers learn in
- * their own copy and report to init over a pipe. */
+/* What init knows about names. Sand never looks a name up itself: the
+ * command's lookups pass through a forwarder in init, which reads the
+ * addresses out of the answers the command gets. An answer for a name
+ * a rule covers puts its addresses in the learned table, one entry per
+ * rule and address, and name rules are judged by that table alone.
+ * Entries expire, so an address a name has left is closed in the end.
+ * Children of init that relay a lookup report to init over a pipe. */
 #define MAX_LEARNED 512
-#define MAX_RECENT 64
-#define MAX_CHECKED 128
-#define MAX_ANSWERS 16
+#define MAX_ANNOUNCED 64
+#define MAX_ANSWERS 32
 #define MAX_NAME 253
-#define LEARNED_LIFETIME 300
-#define CHECKED_LIFETIME 60
+#define LEARNED_LIFETIME 3600
 
 struct learned {
     int rule;
@@ -204,24 +201,15 @@ struct learned {
     long expires;
 };
 
-struct checked {
-    int family;
-    unsigned char addr[16];
-    long expires;
-    int gen;
-};
-
 #define REPORT_NAME 1
 #define REPORT_ADDRS 2
-#define REPORT_CHECKED 3
 #define REPORT_SEEN 4
 
-/* One message from a worker to init; under PIPE_BUF, so written whole. */
+/* One message from a child of init to init; under PIPE_BUF, so written
+ * whole. */
 struct report {
     int kind;
-    int rule;
     int count;
-    int gen;
     int src;
     int port;
     char name[MAX_NAME + 1];
@@ -231,16 +219,50 @@ struct report {
 
 static struct learned learned[MAX_LEARNED];
 static int learned_next = 0;
-static char recent[MAX_RECENT][MAX_NAME + 1];
-static int recent_count = 0;
-static int recent_next = 0;
-static int recent_gen = 0;
-static char announced[MAX_RECENT][MAX_NAME + 1];
+static char announced[MAX_ANNOUNCED][MAX_NAME + 1];
 static int announced_count = 0;
 static int announced_next = 0;
-static struct checked checked[MAX_CHECKED];
-static int checked_next = 0;
 static int report_pipe[2] = {-1, -1};
+
+/* The nameservers of /etc/resolv.conf, as many as a resolver uses, and
+ * for each the forwarder's two sockets, UDP and TCP, with the address
+ * they are bound to (via) and their ports; -1 when there is no
+ * forwarder for it. */
+#define MAX_NS 3
+
+struct nameserver {
+    int family;
+    unsigned char addr[16];
+    int via_family;
+    unsigned char via[16];
+    int udp;
+    int tcp;
+    int udp_port;
+    int tcp_port;
+};
+
+static struct nameserver nameservers[MAX_NS];
+static int nameserver_count = 0;
+static int nameservers_read = 0;
+
+/* A query the forwarder passed on over UDP and whose answer is due:
+ * the socket it went out on and the client the answer goes back to.
+ * Oldest first. */
+#define MAX_PENDING 64
+#define PENDING_LIFETIME 10
+#define SHADOW_WAIT 3000
+#define STREAM_IDLE 30000
+
+struct pending {
+    int fd;
+    int ns;
+    struct sockaddr_storage client;
+    socklen_t client_len;
+    long expires;
+};
+
+static struct pending pending[MAX_PENDING];
+static int pending_count = 0;
 
 /* In learn mode, what was logged already: one line per distinct
  * destination or bind. */
@@ -257,11 +279,11 @@ static struct seen seen[MAX_SEEN];
 static int seen_count = 0;
 static int seen_next = 0;
 
-/* Set in a worker, which may block and so may resolve names. */
+/* Set in a child of init: a worker, which may block, or a relay. */
 static int in_worker = 0;
 
-/* Set by the judgment in init when a name rule could still decide the
- * address: the call is then done again in a worker. */
+/* Set in init when a call turns out to need waiting, a lookup to be
+ * put to the forwarder first: the call is then done in a worker. */
 static int wants_worker = 0;
 
 /* Pipe pair between init and the command for handing over the seccomp
@@ -1036,12 +1058,12 @@ static int name_matches(const struct rule *r, const char *name)
     return strcasecmp(name + nlen - rlen, r->name) == 0;
 }
 
-static int name_in_list(char list[][MAX_NAME + 1], int count, const char *name)
+static int name_covered(const char *name)
 {
     int i;
 
-    for (i = 0; i < count; i++) {
-        if (strcasecmp(list[i], name) == 0) return 1;
+    for (i = 0; i < rule_count; i++) {
+        if (name_matches(&rules[i], name)) return 1;
     }
     return 0;
 }
@@ -1078,28 +1100,6 @@ static int learned_has(int rule, int family, const unsigned char *addr)
     return 0;
 }
 
-static void remember_checked(int family, const unsigned char *addr, int gen)
-{
-    checked[checked_next].family = family;
-    memcpy(checked[checked_next].addr, addr, 16);
-    checked[checked_next].expires = now_seconds() + CHECKED_LIFETIME;
-    checked[checked_next].gen = gen;
-    checked_next = (checked_next + 1) % MAX_CHECKED;
-}
-
-static int checked_recently(int family, const unsigned char *addr)
-{
-    long now = now_seconds();
-    int i;
-
-    for (i = 0; i < MAX_CHECKED; i++) {
-        if (checked[i].expires <= now || checked[i].gen != recent_gen) continue;
-        if (checked[i].family != family) continue;
-        if (memcmp(checked[i].addr, addr, addr_len(family)) == 0) return 1;
-    }
-    return 0;
-}
-
 /* Whether unknown destinations are blocked: any allow rule the user
  * wrote does that; the nameserver rules added for a name do not. */
 static int deny_by_default(int src)
@@ -1115,40 +1115,43 @@ static int deny_by_default(int src)
 /* Whether NAME is new to the log: true the first time. */
 static int announce(const char *name)
 {
-    if (name_in_list(announced, announced_count, name)) return 0;
+    int i;
+
+    for (i = 0; i < announced_count; i++) {
+        if (strcasecmp(announced[i], name) == 0) return 0;
+    }
     snprintf(announced[announced_next], MAX_NAME + 1, "%s", name);
-    announced_next = (announced_next + 1) % MAX_RECENT;
-    if (announced_count < MAX_RECENT) announced_count++;
+    announced_next = (announced_next + 1) % MAX_ANNOUNCED;
+    if (announced_count < MAX_ANNOUNCED) announced_count++;
     return 1;
 }
 
 /* In init: a name the command asked a resolver for. In learn mode it
- * is logged once. Otherwise one a rule covers is kept for resolving on
- * a miss, and one no rule covers is logged once, since under an allow
- * rule its addresses will be blocked and the name is what the user
- * needs to see. */
+ * is logged once. Otherwise one no rule covers is logged once, since
+ * under an allow rule its addresses will be blocked and the name is
+ * what the user needs to see. */
 static void remember_name(const char *name)
 {
-    int i;
-    int covered = 0;
-
     if (learn_mode) {
         if (announce(name)) logline("lookup of %s", name);
         return;
     }
-    for (i = 0; i < rule_count; i++) {
-        if (name_matches(&rules[i], name)) covered = 1;
-    }
-    if (covered) {
-        if (name_in_list(recent, recent_count, name)) return;
-        snprintf(recent[recent_next], MAX_NAME + 1, "%s", name);
-        recent_next = (recent_next + 1) % MAX_RECENT;
-        if (recent_count < MAX_RECENT) recent_count++;
-        recent_gen++;
-        return;
-    }
+    if (name_covered(name)) return;
     if (!deny_by_default(0)) return;
     if (announce(name)) logline("lookup of %s matches no rule", name);
+}
+
+/* The addresses in an answer the command got, learned under every name
+ * rule that covers the name it asked for. */
+static void remember_addrs(const struct report *rep)
+{
+    int i;
+    int j;
+
+    for (i = 0; i < rule_count; i++) {
+        if (!name_matches(&rules[i], rep->name)) continue;
+        for (j = 0; j < rep->count; j++) learn_addr(i, rep->family[j], rep->addr[j]);
+    }
 }
 
 /* In init, learn mode: log a destination or bind the first time. */
@@ -1173,29 +1176,23 @@ static void remember_seen(int src, int family, const unsigned char *addr, int po
 
 static void apply_report(const struct report *rep)
 {
-    int i;
-
     if (rep->kind == REPORT_NAME) remember_name(rep->name);
     if (rep->kind == REPORT_SEEN) remember_seen(rep->src, rep->family[0], rep->addr[0], rep->port);
-    if (rep->kind == REPORT_ADDRS) {
-        for (i = 0; i < rep->count; i++) learn_addr(rep->rule, rep->family[i], rep->addr[i]);
-    }
-    if (rep->kind == REPORT_CHECKED) remember_checked(rep->family[0], rep->addr[0], rep->gen);
+    if (rep->kind == REPORT_ADDRS) remember_addrs(rep);
 }
 
-/* Record something learned: here, and in init when this is a worker.
- * A name or a seen address is only for init, which writes the log. */
+/* Record something seen: here in init, or sent to init from a child of
+ * it, which has only a copy of the tables. */
 static void note(const struct report *rep)
 {
     if (!in_worker) {
         apply_report(rep);
         return;
     }
-    if (rep->kind != REPORT_NAME && rep->kind != REPORT_SEEN) apply_report(rep);
     if (write(report_pipe[1], rep, sizeof(*rep)) < 0) return;
 }
 
-/* In init: take in what the workers reported. */
+/* In init: take in what its children reported. */
 static void drain_reports(void)
 {
     struct report rep;
@@ -1207,75 +1204,226 @@ static void drain_reports(void)
     }
 }
 
-/* In a worker: resolve NAME through the sandbox's /etc/hosts and
- * resolv.conf, the same files the command uses, and learn the answers
- * under every name rule that covers it. */
-static void resolve_name(const char *name)
+/* Read a DNS message: the name of its one question into rep->name, in
+ * lower case, and from an answer without error its A and AAAA records
+ * into rep, an IPv4 address carried in an AAAA as IPv4. Records count
+ * whatever name they stand under: a CNAME chain ends in the addresses
+ * of the name asked for. Returns 0 for what is not a plain query or
+ * the answer to one, else 1 with *response and *qtype set. */
+static int dns_read(const unsigned char *msg, size_t len, struct report *rep, int *response, int *qtype)
 {
-    struct addrinfo hints;
-    struct addrinfo *res;
-    struct addrinfo *ai;
-    struct report rep;
-    const struct sockaddr_in *in4;
-    const struct sockaddr_in6 *in6;
-    int i;
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    size_t off = 12;
+    size_t n = 0;
+    size_t i;
+    unsigned int label;
+    unsigned int records;
+    unsigned int type;
+    unsigned int size;
+    unsigned char c;
 
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(name, NULL, &hints, &res) != 0) return;
-    memset(&rep, 0, sizeof(rep));
-    rep.kind = REPORT_ADDRS;
-    for (ai = res; ai != NULL && rep.count < MAX_ANSWERS; ai = ai->ai_next) {
-        if (ai->ai_family == AF_INET) {
-            in4 = (const struct sockaddr_in *)ai->ai_addr;
-            rep.family[rep.count] = AF_INET;
-            memcpy(rep.addr[rep.count], &in4->sin_addr, 4);
-        } else if (ai->ai_family == AF_INET6) {
-            in6 = (const struct sockaddr_in6 *)ai->ai_addr;
-            rep.family[rep.count] = AF_INET6;
-            memcpy(rep.addr[rep.count], in6->sin6_addr.s6_addr, 16);
+    memset(rep, 0, sizeof(*rep));
+    if (len < 12 + 1 + 4) return 0;
+    if (msg[2] & 0x78) return 0;
+    if (msg[4] != 0 || msg[5] != 1) return 0;
+    for (;;) {
+        if (off >= len) return 0;
+        label = msg[off];
+        off++;
+        if (label == 0) break;
+        if (label > 63) return 0;
+        if (off + label > len) return 0;
+        if (n + label + 1 > MAX_NAME) return 0;
+        if (n > 0) rep->name[n++] = '.';
+        for (i = 0; i < label; i++) {
+            c = msg[off + i];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c < 0x21 || c > 0x7e) c = '?';
+            rep->name[n++] = c;
+        }
+        off += label;
+    }
+    if (n == 0 || off + 4 > len) return 0;
+    *qtype = (msg[off] << 8) | msg[off + 1];
+    off += 4;
+    *response = (msg[2] & 0x80) != 0;
+    if (!*response || (msg[3] & 0x0f) != 0) return 1;
+
+    records = (msg[6] << 8) | msg[7];
+    while (records > 0 && rep->count < MAX_ANSWERS) {
+        records--;
+        /* The record's name: labels, ended by a zero or a pointer. */
+        for (;;) {
+            if (off >= len) return 1;
+            label = msg[off];
+            if (label == 0) {
+                off++;
+                break;
+            }
+            if ((label & 0xc0) == 0xc0) {
+                off += 2;
+                break;
+            }
+            if (label > 63) return 1;
+            off += 1 + label;
+        }
+        if (off + 10 > len) return 1;
+        type = (msg[off] << 8) | msg[off + 1];
+        size = (msg[off + 8] << 8) | msg[off + 9];
+        off += 10;
+        if (off + size > len) return 1;
+        if (type == 1 && size == 4) {
+            rep->family[rep->count] = AF_INET;
+            memcpy(rep->addr[rep->count], msg + off, 4);
+            rep->count++;
+        } else if (type == 28 && size == 16 && memcmp(msg + off, mapped, 12) == 0) {
+            rep->family[rep->count] = AF_INET;
+            memcpy(rep->addr[rep->count], msg + off + 12, 4);
+            rep->count++;
+        } else if (type == 28 && size == 16) {
+            rep->family[rep->count] = AF_INET6;
+            memcpy(rep->addr[rep->count], msg + off, 16);
+            rep->count++;
+        }
+        off += size;
+    }
+    return 1;
+}
+
+/* The nameserver lines of /etc/resolv.conf, the file the sandbox sees
+ * too. Without one a resolver asks this host. Read once, before the
+ * namespaces are entered. */
+static void read_nameservers(void)
+{
+    FILE *f;
+    char line[256];
+    char *p;
+    char *end;
+    struct nameserver *ns;
+
+    if (nameservers_read) return;
+    nameservers_read = 1;
+    f = fopen("/etc/resolv.conf", "r");
+    while (f != NULL && nameserver_count < MAX_NS && fgets(line, sizeof(line), f) != NULL) {
+        p = line + strspn(line, " \t");
+        if (strncmp(p, "nameserver", 10) != 0 || (p[10] != ' ' && p[10] != '\t')) continue;
+        p += 10;
+        p += strspn(p, " \t");
+        end = p + strcspn(p, " \t\r\n%#");
+        *end = '\0';
+        ns = &nameservers[nameserver_count];
+        memset(ns, 0, sizeof(*ns));
+        if (inet_pton(AF_INET, p, ns->addr) == 1) {
+            ns->family = AF_INET;
+        } else if (inet_pton(AF_INET6, p, ns->addr) == 1) {
+            ns->family = AF_INET6;
         } else {
             continue;
         }
-        rep.count++;
+        ns->udp = -1;
+        ns->tcp = -1;
+        nameserver_count++;
     }
-    freeaddrinfo(res);
-    if (rep.count == 0) return;
-    for (i = 0; i < rule_count; i++) {
-        if (!name_matches(&rules[i], name)) continue;
-        rep.rule = i;
-        note(&rep);
-    }
+    if (f != NULL) fclose(f);
+    if (nameserver_count > 0) return;
+    ns = &nameservers[0];
+    memset(ns, 0, sizeof(*ns));
+    ns->family = AF_INET;
+    ns->addr[0] = 127;
+    ns->addr[3] = 1;
+    ns->udp = -1;
+    ns->tcp = -1;
+    nameserver_count = 1;
 }
 
-/* In a worker, for an address no rule has settled: resolve every name
- * written in a rule and every name the command has asked for, then
- * mark the address checked so the next call to it is judged from the
- * table alone. */
-static void resolve_all(int family, const unsigned char *addr)
+/* The parts of an IP socket address the rules look at; 0 for anything
+ * that is not an IPv4 or IPv6 address of full length. IPv4 carried on
+ * an IPv6 socket as ::ffff:a.b.c.d is IPv4. In *match, the address to
+ * compare: as a destination 0.0.0.0 or :: means this host and is
+ * matched as loopback. */
+static int ip_parts(const struct sockaddr_storage *ss, socklen_t len, int src, int *family, const unsigned char **addr, const unsigned char **match, int *port)
 {
-    struct report rep;
-    int i;
-    int j;
-    int written;
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    static const unsigned char zero[16];
+    static const unsigned char loop4[16] = { 127, 0, 0, 1 };
+    static const unsigned char loop6[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const struct sockaddr_in *in4;
+    const struct sockaddr_in6 *in6;
 
-    for (i = 0; i < rule_count; i++) {
-        if (rules[i].name != NULL && !rules[i].wildcard) resolve_name(rules[i].name);
-    }
-    for (i = 0; i < recent_count; i++) {
-        written = 0;
-        for (j = 0; j < rule_count; j++) {
-            if (rules[j].name != NULL && !rules[j].wildcard && strcasecmp(rules[j].name, recent[i]) == 0) written = 1;
+    if (ss->ss_family == AF_INET && len >= sizeof(*in4)) {
+        in4 = (const struct sockaddr_in *)ss;
+        *family = AF_INET;
+        *addr = (const unsigned char *)&in4->sin_addr;
+        *port = ntohs(in4->sin_port);
+    } else if (ss->ss_family == AF_INET6 && len >= sizeof(*in6)) {
+        in6 = (const struct sockaddr_in6 *)ss;
+        *family = AF_INET6;
+        *addr = in6->sin6_addr.s6_addr;
+        *port = ntohs(in6->sin6_port);
+        if (memcmp(*addr, mapped, 12) == 0) {
+            *family = AF_INET;
+            *addr += 12;
         }
-        if (!written) resolve_name(recent[i]);
+    } else {
+        return 0;
     }
-    memset(&rep, 0, sizeof(rep));
-    rep.kind = REPORT_CHECKED;
-    rep.family[0] = family;
-    memcpy(rep.addr[0], addr, 16);
-    rep.gen = recent_gen;
-    note(&rep);
+    *match = *addr;
+    if (!src && *family == AF_INET && memcmp(*addr, zero, 4) == 0) *match = loop4;
+    if (!src && *family == AF_INET6 && memcmp(*addr, zero, 16) == 0) *match = loop6;
+    return 1;
+}
+
+/* Which nameserver a destination is, port 53 on its address, among
+ * those the forwarder stands in for; -1 for any other destination. */
+static int nameserver_of(const struct sockaddr_storage *ss, socklen_t len)
+{
+    const unsigned char *addr;
+    const unsigned char *match;
+    int family;
+    int port;
+    int i;
+
+    if (!ip_parts(ss, len, 0, &family, &addr, &match, &port)) return -1;
+    if (port != 53) return -1;
+    for (i = 0; i < nameserver_count; i++) {
+        if (nameservers[i].udp < 0 || nameservers[i].family != family) continue;
+        if (memcmp(nameservers[i].addr, match, addr_len(family)) == 0) return i;
+    }
+    return -1;
+}
+
+/* An address and port as a socket address of the given family, an IPv4
+ * address for an IPv6 socket written ::ffff:a.b.c.d. Returns its
+ * length. */
+static socklen_t make_addr(int domain, int family, const unsigned char *addr, int port, struct sockaddr_storage *ss)
+{
+    struct sockaddr_in *in4 = (struct sockaddr_in *)ss;
+    struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
+
+    memset(ss, 0, sizeof(*ss));
+    if (domain == AF_INET) {
+        in4->sin_family = AF_INET;
+        in4->sin_port = htons(port);
+        memcpy(&in4->sin_addr, addr, 4);
+        return sizeof(*in4);
+    }
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons(port);
+    if (family == AF_INET) {
+        in6->sin6_addr.s6_addr[10] = 0xff;
+        in6->sin6_addr.s6_addr[11] = 0xff;
+        memcpy(in6->sin6_addr.s6_addr + 12, addr, 4);
+    } else {
+        memcpy(in6->sin6_addr.s6_addr, addr, 16);
+    }
+    return sizeof(*in6);
+}
+
+/* Where the forwarder stands in for a nameserver, for a socket of the
+ * given family. */
+static socklen_t forwarder_addr(int domain, int ns, int port, struct sockaddr_storage *ss)
+{
+    return make_addr(domain, nameservers[ns].via_family, nameservers[ns].via, port, ss);
 }
 
 /* Walk the rules for one address: the verdict, and in *last the rule
@@ -1302,20 +1450,6 @@ static int walk_rules(int src, int family, const unsigned char *addr, int port, 
     return allowed;
 }
 
-/* Whether a name rule after the deciding one could still turn the
- * verdict once its addresses are known. */
-static int name_pending(int src, int port, int allowed, int last)
-{
-    int i;
-
-    for (i = last + 1; i < rule_count; i++) {
-        if (rules[i].src != src || rules[i].name == NULL) continue;
-        if (port < rules[i].port_lo || port > rules[i].port_hi) continue;
-        if (rules[i].allow != allowed) return 1;
-    }
-    return 0;
-}
-
 /* The log line for a blocked call: the address, and what decided it,
  * which is what to change in the rules. */
 static void explain_block(int src, int family, const unsigned char *addr, int port, int last)
@@ -1338,17 +1472,9 @@ static void explain_block(int src, int family, const unsigned char *addr, int po
  * as any --allow exists for that direction. Anything that is
  * not an IPv4 or IPv6 address of full length is left to the kernel,
  * which judges the very bytes copied here and rejects them (except
- * AF_UNSPEC, which disconnects). IPv4 carried on an IPv6 socket as
- * ::ffff:a.b.c.d is judged as the IPv4 address. As a destination
- * 0.0.0.0 or :: means this host and is judged as loopback. */
+ * AF_UNSPEC, which disconnects). */
 static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
 {
-    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    static const unsigned char zero[16];
-    static const unsigned char loop4[4] = { 127, 0, 0, 1 };
-    static const unsigned char loop6[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-    const struct sockaddr_in *in4;
-    const struct sockaddr_in6 *in6;
     const unsigned char *addr;
     const unsigned char *match;
     int family;
@@ -1357,27 +1483,7 @@ static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
     int last;
     struct report rep;
 
-    if (ss->ss_family == AF_INET && len >= sizeof(*in4)) {
-        in4 = (const struct sockaddr_in *)ss;
-        family = AF_INET;
-        addr = (const unsigned char *)&in4->sin_addr;
-        port = ntohs(in4->sin_port);
-    } else if (ss->ss_family == AF_INET6 && len >= sizeof(*in6)) {
-        in6 = (const struct sockaddr_in6 *)ss;
-        family = AF_INET6;
-        addr = in6->sin6_addr.s6_addr;
-        port = ntohs(in6->sin6_port);
-        if (memcmp(addr, mapped, 12) == 0) {
-            family = AF_INET;
-            addr += 12;
-        }
-    } else {
-        return 1;
-    }
-    match = addr;
-    if (!src && family == AF_INET && memcmp(addr, zero, 4) == 0) match = loop4;
-    if (!src && family == AF_INET6 && memcmp(addr, zero, 16) == 0) match = loop6;
-
+    if (!ip_parts(ss, len, src, &family, &addr, &match, &port)) return 1;
     if (learn_mode) {
         memset(&rep, 0, sizeof(rep));
         rep.kind = REPORT_SEEN;
@@ -1389,15 +1495,6 @@ static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
         return 1;
     }
     allowed = walk_rules(src, family, match, port, &last);
-    if (!src && name_pending(src, port, allowed, last) && !checked_recently(family, match)) {
-        /* Only a worker may resolve; init hands the call over. */
-        if (!in_worker) {
-            wants_worker = 1;
-            return 0;
-        }
-        resolve_all(family, match);
-        allowed = walk_rules(src, family, match, port, &last);
-    }
     if (!allowed) explain_block(src, family, addr, port, last);
     return allowed;
 }
@@ -1472,6 +1569,36 @@ static int enter_command_fs(pid_t tid)
     return 0;
 }
 
+/* A connect to a nameserver is made to the forwarder instead, so every
+ * query and answer on that socket passes through init, however the
+ * command writes and reads them. The address was judged by the rules
+ * before this. Left alone: an IPv6-only socket when the forwarder is
+ * on an IPv4 address, and anything that is not plain UDP or TCP.
+ * Returns the length of the address now in *ss. */
+static socklen_t redirect_lookup(const struct request *req, struct sockaddr_storage *ss, socklen_t len)
+{
+    socklen_t n = sizeof(int);
+    int type;
+    int protocol;
+    int only = 0;
+    int ns;
+
+    if (req->domain == AF_UNIX) return len;
+    ns = nameserver_of(ss, len);
+    if (ns < 0) return len;
+    if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0) return len;
+    n = sizeof(int);
+    if (getsockopt(req->sock, SOL_SOCKET, SO_PROTOCOL, &protocol, &n) < 0) return len;
+    if (req->domain == AF_INET && nameservers[ns].via_family != AF_INET) return len;
+    if (req->domain == AF_INET6 && nameservers[ns].via_family == AF_INET) {
+        n = sizeof(int);
+        if (getsockopt(req->sock, IPPROTO_IPV6, IPV6_V6ONLY, &only, &n) < 0 || only) return len;
+    }
+    if (type == SOCK_DGRAM && protocol == IPPROTO_UDP) return forwarder_addr(req->domain, ns, nameservers[ns].udp_port, ss);
+    if (type == SOCK_STREAM && protocol == IPPROTO_TCP) return forwarder_addr(req->domain, ns, nameservers[ns].tcp_port, ss);
+    return len;
+}
+
 static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *resp)
 {
     struct sockaddr_storage ss;
@@ -1493,6 +1620,7 @@ static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *r
         resp->error = blocked_error(req, is_bind);
         return;
     }
+    if (!is_bind) len = redirect_lookup(req, &ss, len);
     if (is_bind) {
         r = bind(req->sock, (struct sockaddr *)&ss, len);
     } else {
@@ -1556,68 +1684,64 @@ static int translate_control(struct request *req, struct msghdr *mh, int *taken)
     return n;
 }
 
+/* In a worker: put the command's query to the forwarder and wait for
+ * the answer to come back through it, so that its addresses are in
+ * init's table before the command has an answer of its own. */
+static void shadow_lookup(int ns, const unsigned char *msg, size_t len)
+{
+    struct sockaddr_storage ss;
+    struct pollfd pfd;
+    unsigned char reply[512];
+    socklen_t ss_len;
+    int s;
+
+    s = socket(nameservers[ns].via_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    ss_len = forwarder_addr(nameservers[ns].via_family, ns, nameservers[ns].udp_port, &ss);
+    if (connect(s, (struct sockaddr *)&ss, ss_len) == 0 && send(s, msg, len, 0) >= 0) {
+        pfd.fd = s;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, SHADOW_WAIT) > 0) recv(s, reply, sizeof(reply), 0);
+    }
+    close(s);
+}
+
+/* A query sent to a nameserver with an address goes out as the command
+ * sent it: a resolver that names the server checks where the answer
+ * comes from, so the forwarder cannot stand in. For a name a rule
+ * covers the same query is put to the forwarder first, which is how
+ * its addresses get learned; that waits, so it is a worker's job. Any
+ * other name is only noted for the log. Returns 0 to go on with the
+ * send, or -EAGAIN after asking for a worker. */
+static int watch_lookup(const struct request *req, const struct sockaddr_storage *ss, socklen_t len, const unsigned char *msg, size_t msg_len)
+{
+    struct report rep;
+    socklen_t n = sizeof(int);
+    int type;
+    int response;
+    int qtype;
+    int ns;
+
+    ns = nameserver_of(ss, len);
+    if (ns < 0) return 0;
+    if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0 || type != SOCK_DGRAM) return 0;
+    if (!dns_read(msg, msg_len, &rep, &response, &qtype) || response) return 0;
+    if (qtype != 1 && qtype != 28) return 0;
+    if (learn_mode || !name_covered(rep.name)) {
+        rep.kind = REPORT_NAME;
+        note(&rep);
+        return 0;
+    }
+    if (!in_worker) {
+        wants_worker = 1;
+        return -EAGAIN;
+    }
+    shadow_lookup(ns, msg, msg_len);
+    return 0;
+}
+
 /* Send data read from the command's memory, to the given address if
  * any, with its control data if any. Returns bytes sent or -errno. */
-static int sockaddr_port(const struct sockaddr_storage *ss)
-{
-    if (ss->ss_family == AF_INET) return ntohs(((const struct sockaddr_in *)ss)->sin_port);
-    if (ss->ss_family == AF_INET6) return ntohs(((const struct sockaddr_in6 *)ss)->sin6_port);
-    return -1;
-}
-
-/* A query to a resolver, sent with an address or on a connected datagram
- * socket, names what the command is about to connect to; the name goes
- * to init. Only the question of a plain query is read: one name, type
- * A or AAAA, no compression. A query written with send(2) on a
- * connected socket is not trapped and so not seen. */
-static void snoop_dns(struct request *req, const struct sockaddr_storage *dst, const unsigned char *msg, size_t len)
-{
-    struct sockaddr_storage peer;
-    socklen_t peer_len = sizeof(peer);
-    socklen_t opt_len = sizeof(int);
-    struct report rep;
-    int type;
-    size_t off = 12;
-    size_t n = 0;
-    size_t i;
-    unsigned int label;
-    int qtype;
-    unsigned char c;
-
-    if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &opt_len) < 0 || type != SOCK_DGRAM) return;
-    if (dst == NULL) {
-        if (getpeername(req->sock, (struct sockaddr *)&peer, &peer_len) < 0) return;
-        dst = &peer;
-    }
-    if (sockaddr_port(dst) != 53) return;
-    if (len < 12 + 1 + 4) return;
-    if (msg[2] & 0x80) return;
-    if (msg[4] != 0 || msg[5] != 1) return;
-    memset(&rep, 0, sizeof(rep));
-    for (;;) {
-        if (off >= len) return;
-        label = msg[off];
-        off++;
-        if (label == 0) break;
-        if (label > 63) return;
-        if (off + label > len) return;
-        if (n + label + 1 > MAX_NAME) return;
-        if (n > 0) rep.name[n++] = '.';
-        for (i = 0; i < label; i++) {
-            c = msg[off + i];
-            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-            if (c < 0x21 || c > 0x7e) c = '?';
-            rep.name[n++] = c;
-        }
-        off += label;
-    }
-    if (n == 0 || off + 4 > len) return;
-    qtype = (msg[off] << 8) | msg[off + 1];
-    if (qtype != 1 && qtype != 28) return;
-    rep.kind = REPORT_NAME;
-    note(&rep);
-}
-
 static long send_pieces(struct request *req, const struct iovec *remote_iov, int count, unsigned long name_addr, socklen_t name_len, unsigned long control_addr, size_t control_len, int flags)
 {
     struct sockaddr_storage ss;
@@ -1680,7 +1804,7 @@ static long send_pieces(struct request *req, const struct iovec *remote_iov, int
     } else {
         r = 0;
     }
-    if (r == 0 && req->domain != AF_UNIX && (has_name_rules() || learn_mode)) snoop_dns(req, mh.msg_name, buf, total);
+    if (r == 0 && mh.msg_name != NULL && req->domain != AF_UNIX) r = watch_lookup(req, &ss, name_len, buf, total);
     if (r == 0 && control != NULL) {
         fd_count = translate_control(req, &mh, taken);
         if (fd_count < 0) {
@@ -1888,8 +2012,9 @@ static void handle_request(int listener)
             respond(&req, &resp);
             return;
         }
-        /* A name rule may yet decide this address: nothing was done,
-         * so the call is judged again in a worker, which can resolve. */
+        /* A lookup has to go through the forwarder first: nothing
+         * was done, so the call is made again in a worker, which can
+         * wait for that. */
         memset(&resp, 0, sizeof(resp));
         resp.id = req.notif.id;
     }
@@ -1908,13 +2033,291 @@ static void handle_request(int listener)
     _exit(0);
 }
 
+/* ---- the forwarder, running in init ---- */
+
+/* A socket of the given type bound to the address, on a port of the
+ * kernel's choice returned in *port; -1 if that fails. */
+static int bound_socket(int type, int family, const unsigned char *addr, int *port)
+{
+    struct sockaddr_storage ss;
+    socklen_t len;
+    int s;
+
+    s = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    len = make_addr(family, family, addr, 0, &ss);
+    if (bind(s, (struct sockaddr *)&ss, len) < 0 || getsockname(s, (struct sockaddr *)&ss, &len) < 0) {
+        close(s);
+        return -1;
+    }
+    if (type == SOCK_STREAM && listen(s, 16) < 0) {
+        close(s);
+        return -1;
+    }
+    if (family == AF_INET) *port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    else *port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    return s;
+}
+
+/* The forwarder's two sockets for one nameserver on the given address;
+ * 0 unless both could be had. */
+static int stand_in(struct nameserver *ns, int family, const unsigned char *addr)
+{
+    ns->udp = bound_socket(SOCK_DGRAM, family, addr, &ns->udp_port);
+    ns->tcp = bound_socket(SOCK_STREAM, family, addr, &ns->tcp_port);
+    if (ns->udp >= 0 && ns->tcp >= 0) {
+        ns->via_family = family;
+        memcpy(ns->via, addr, 16);
+        return 1;
+    }
+    if (ns->udp >= 0) close(ns->udp);
+    if (ns->tcp >= 0) close(ns->tcp);
+    ns->udp = -1;
+    ns->tcp = -1;
+    return 0;
+}
+
+/* For each nameserver a UDP and a TCP socket that stand in for it: on
+ * the nameserver's own address when that is an address of this host (a
+ * local resolver such as 127.0.0.53), so that a resolver comparing the
+ * address an answer comes from with the one it asked still agrees;
+ * otherwise on 127.0.0.1. A nameserver without them is talked to
+ * directly, and what is asked of it over a connected socket goes
+ * unseen. */
+static void open_forwarder(void)
+{
+    static const unsigned char loop4[16] = { 127, 0, 0, 1 };
+    char text[INET6_ADDRSTRLEN];
+    struct nameserver *ns;
+    int i;
+
+    for (i = 0; i < nameserver_count; i++) {
+        ns = &nameservers[i];
+        if (stand_in(ns, ns->family, ns->addr)) continue;
+        if (stand_in(ns, AF_INET, loop4)) continue;
+        inet_ntop(ns->family, ns->addr, text, sizeof(text));
+        logline("no forwarder for nameserver %s: lookups through it are not seen", text);
+    }
+}
+
+/* The nameserver's own address, port 53. Returns its length. */
+static socklen_t upstream_addr(int k, struct sockaddr_storage *ss)
+{
+    return make_addr(nameservers[k].family, nameservers[k].family, nameservers[k].addr, 53, ss);
+}
+
+static void drop_pending(int i)
+{
+    close(pending[i].fd);
+    memmove(&pending[i], &pending[i + 1], (pending_count - i - 1) * sizeof(pending[0]));
+    pending_count--;
+}
+
+static unsigned char dns_buf[65535];
+
+/* Datagrams waiting on a nameserver's UDP socket: each goes on to the
+ * nameserver from a socket of its own, which the answer comes back to.
+ * The name asked for is noted for the log. */
+static void forward_query(int k)
+{
+    struct nameserver *ns = &nameservers[k];
+    struct sockaddr_storage up;
+    struct sockaddr_storage client;
+    struct report rep;
+    socklen_t client_len;
+    socklen_t len;
+    ssize_t n;
+    int response;
+    int qtype;
+    int round;
+    int fd;
+
+    for (round = 0; round < 16; round++) {
+        client_len = sizeof(client);
+        n = recvfrom(ns->udp, dns_buf, sizeof(dns_buf), 0, (struct sockaddr *)&client, &client_len);
+        if (n < 0) return;
+        if (dns_read(dns_buf, n, &rep, &response, &qtype) && !response && (qtype == 1 || qtype == 28)) remember_name(rep.name);
+        fd = socket(ns->family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) continue;
+        len = upstream_addr(k, &up);
+        if (connect(fd, (struct sockaddr *)&up, len) < 0 || send(fd, dns_buf, n, 0) < 0) {
+            close(fd);
+            continue;
+        }
+        if (pending_count == MAX_PENDING) drop_pending(0);
+        pending[pending_count].fd = fd;
+        pending[pending_count].ns = k;
+        pending[pending_count].client = client;
+        pending[pending_count].client_len = client_len;
+        pending[pending_count].expires = now_seconds() + PENDING_LIFETIME;
+        pending_count++;
+    }
+}
+
+/* The answer to a pending query: its addresses are learned, then it
+ * goes back to the client, in that order, so the table is ready before
+ * the command can connect. */
+static void forward_answer(int i)
+{
+    struct report rep;
+    ssize_t n;
+    int response;
+    int qtype;
+
+    n = recv(pending[i].fd, dns_buf, sizeof(dns_buf), 0);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (n > 0) {
+        if (dns_read(dns_buf, n, &rep, &response, &qtype) && response && rep.count > 0) {
+            rep.kind = REPORT_ADDRS;
+            apply_report(&rep);
+        }
+        sendto(nameservers[pending[i].ns].udp, dns_buf, n, 0, (struct sockaddr *)&pending[i].client, pending[i].client_len);
+    }
+    drop_pending(i);
+}
+
+/* Bytes of a DNS exchange over TCP, one direction: each message has
+ * its length in front. */
+struct stream {
+    unsigned char buf[2 + 65535];
+    size_t len;
+};
+
+/* Add bytes to one direction of a stream and note what each complete
+ * message says: the name in a query from the command, the addresses in
+ * an answer from the nameserver. */
+static void stream_feed(struct stream *st, const unsigned char *data, size_t n, int from_command)
+{
+    struct report rep;
+    size_t take;
+    size_t size;
+    int response;
+    int qtype;
+
+    while (n > 0) {
+        take = sizeof(st->buf) - st->len;
+        if (take > n) take = n;
+        memcpy(st->buf + st->len, data, take);
+        st->len += take;
+        data += take;
+        n -= take;
+        for (;;) {
+            if (st->len < 2) break;
+            size = (st->buf[0] << 8) | st->buf[1];
+            if (st->len < 2 + size) break;
+            if (dns_read(st->buf + 2, size, &rep, &response, &qtype)) {
+                if (from_command && !response && (qtype == 1 || qtype == 28)) {
+                    rep.kind = REPORT_NAME;
+                    note(&rep);
+                }
+                if (!from_command && response && rep.count > 0) {
+                    rep.kind = REPORT_ADDRS;
+                    note(&rep);
+                }
+            }
+            memmove(st->buf, st->buf + 2 + size, st->len - 2 - size);
+            st->len -= 2 + size;
+        }
+    }
+}
+
+static int send_all(int fd, const unsigned char *data, size_t n)
+{
+    ssize_t r;
+
+    while (n > 0) {
+        r = send(fd, data, n, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
+        data += r;
+        n -= r;
+    }
+    return 0;
+}
+
+/* In a child of init: carry one TCP connection between the command and
+ * the nameserver until both sides are done or it falls silent. What an
+ * answer says is reported to init before the answer is passed on. */
+static void relay_stream(int client, int k)
+{
+    static struct stream streams[2];
+    unsigned char buf[16384];
+    struct sockaddr_storage up;
+    struct pollfd fds[2];
+    socklen_t len;
+    ssize_t n;
+    int fd[2];
+    int open_sides = 2;
+    int ready;
+    int i;
+
+    fd[0] = client;
+    fd[1] = socket(nameservers[k].family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd[1] < 0) return;
+    len = upstream_addr(k, &up);
+    if (connect(fd[1], (struct sockaddr *)&up, len) < 0) return;
+    for (i = 0; i < 2; i++) {
+        fds[i].fd = fd[i];
+        fds[i].events = POLLIN;
+    }
+    while (open_sides > 0) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        ready = poll(fds, 2, STREAM_IDLE);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return;
+        for (i = 0; i < 2; i++) {
+            if (fds[i].revents == 0) continue;
+            n = read(fd[i], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                /* This side is done sending; tell the other. */
+                shutdown(fd[1 - i], SHUT_WR);
+                fds[i].fd = -1;
+                open_sides--;
+                continue;
+            }
+            stream_feed(&streams[i], buf, n, i == 0);
+            if (send_all(fd[1 - i], buf, n) < 0) return;
+        }
+    }
+}
+
+/* A TCP connection to a nameserver's stand-in: a child of init relays
+ * it, since it may last and may block. */
+static void accept_lookup(int k)
+{
+    pid_t child;
+    int client;
+
+    client = accept4(nameservers[k].tcp, NULL, NULL, SOCK_CLOEXEC);
+    if (client < 0) return;
+    child = fork();
+    if (child < 0) {
+        close(client);
+        return;
+    }
+    if (child > 0) {
+        close(client);
+        return;
+    }
+    in_worker = 1;
+    forward_to = 0;
+    relay_stream(client, k);
+    _exit(0);
+}
+
 /* Reap until the command exits, serving broker requests meanwhile when
  * there is a listener (-1 otherwise); returns the command's wait status.
  * The reaping also collects the request workers. */
 static int supervise(int listener, pid_t child)
 {
-    struct pollfd fds[3];
+    struct pollfd fds[3 + 2 * MAX_NS + MAX_PENDING];
     struct signalfd_siginfo info;
+    long now;
+    int count;
+    int waiting;
+    int i;
     sigset_t chld;
     int status;
     pid_t pid;
@@ -1932,16 +2335,38 @@ static int supervise(int listener, pid_t child)
     fds[2].events = POLLIN;
 
     for (;;) {
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        fds[2].revents = 0;
-        if (poll(fds, 3, -1) < 0) {
+        /* After the three fixed ones: two sockets per nameserver, then
+         * one per query whose answer is due. */
+        count = 3;
+        for (i = 0; i < nameserver_count; i++) {
+            fds[count++].fd = nameservers[i].udp;
+            fds[count++].fd = nameservers[i].tcp;
+        }
+        waiting = pending_count;
+        for (i = 0; i < waiting; i++) fds[count++].fd = pending[i].fd;
+        for (i = 0; i < count; i++) {
+            fds[i].events = POLLIN;
+            fds[i].revents = 0;
+        }
+        if (poll(fds, count, waiting > 0 ? 1000 : -1) < 0) {
             if (errno == EINTR) continue;
             die("poll");
         }
-        /* A worker reports before it answers the command, so what it
-         * learned is in the pipe before the command's next call. */
+        /* A child reports before it answers the command, so what it
+         * saw is in the pipe before the command's next call. */
         drain_reports();
+        /* Answers before requests, so a connect that follows a lookup
+         * finds its addresses; from the last, since each one handled
+         * leaves the list. Then queries nobody answered. */
+        now = now_seconds();
+        for (i = waiting - 1; i >= 0; i--) {
+            if (fds[3 + 2 * nameserver_count + i].revents != 0) forward_answer(i);
+            else if (pending[i].expires <= now) drop_pending(i);
+        }
+        for (i = 0; i < nameserver_count; i++) {
+            if (fds[3 + 2 * i].revents & POLLIN) forward_query(i);
+            if (fds[3 + 2 * i + 1].revents & POLLIN) accept_lookup(i);
+        }
         if (fds[0].revents & POLLIN) handle_request(listener);
         if (fds[1].revents & POLLIN) {
             if (read(fds[1].fd, &info, sizeof(info)) < 0) die("read signalfd");
@@ -2207,6 +2632,7 @@ static int run_init(const char *cwd)
     if (has_name_rules() || learn_mode) {
         if (pipe2(report_pipe, O_CLOEXEC) < 0) die("pipe");
         if (fcntl(report_pipe[0], F_SETFL, O_NONBLOCK) < 0) die("fcntl");
+        open_forwarder();
     }
 
     child = fork();
@@ -2431,56 +2857,27 @@ static void append_rule(const struct rule *r)
 
 /* A name rule can only work if the command can look names up, so the
  * first one lets port 53 through to the nameservers in /etc/resolv.conf
- * (the same file the sandbox sees), and nowhere else. Without a
- * nameserver line the resolver asks this host. */
+ * (the same file the sandbox sees), and nowhere else. */
 static void allow_nameservers(void)
 {
-    FILE *f;
-    char line[256];
-    char *p;
-    char *end;
+    char text[INET6_ADDRSTRLEN];
     struct rule r;
-    int found = 0;
+    int i;
 
-    f = fopen("/etc/resolv.conf", "r");
-    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
-        p = line + strspn(line, " \t");
-        if (strncmp(p, "nameserver", 10) != 0 || (p[10] != ' ' && p[10] != '\t')) continue;
-        p += 10;
-        p += strspn(p, " \t");
-        end = p + strcspn(p, " \t\r\n%#");
-        *end = '\0';
+    read_nameservers();
+    for (i = 0; i < nameserver_count; i++) {
         memset(&r, 0, sizeof(r));
-        if (inet_pton(AF_INET, p, r.addr) == 1) {
-            r.family = AF_INET;
-            r.prefix = 32;
-        } else if (inet_pton(AF_INET6, p, r.addr) == 1) {
-            r.family = AF_INET6;
-            r.prefix = 128;
-        } else {
-            continue;
-        }
+        r.family = nameservers[i].family;
+        memcpy(r.addr, nameservers[i].addr, 16);
+        r.prefix = r.family == AF_INET ? 32 : 128;
         r.allow = 1;
         r.implicit = 1;
         r.port_lo = 53;
         r.port_hi = 53;
-        if (asprintf(&r.text, "nameserver %s", p) < 0) die("asprintf");
+        inet_ntop(r.family, r.addr, text, sizeof(text));
+        if (asprintf(&r.text, "nameserver %s", text) < 0) die("asprintf");
         append_rule(&r);
-        found = 1;
     }
-    if (f != NULL) fclose(f);
-    if (found) return;
-    memset(&r, 0, sizeof(r));
-    r.allow = 1;
-    r.implicit = 1;
-    r.family = AF_INET;
-    r.addr[0] = 127;
-    r.addr[3] = 1;
-    r.prefix = 32;
-    r.port_lo = 53;
-    r.port_hi = 53;
-    r.text = "nameserver 127.0.0.1";
-    append_rule(&r);
 }
 
 /* RULE = [src:][ADDR[/PREFIX] | NAME][:PORT[-PORT]] | all
@@ -2770,6 +3167,7 @@ int main(int argc, char **argv)
     if (rule_count > 0 && !host_network) fail("--allow and --block need --net host");
     if (rule_count > 0 && learn_mode) fail("--allow and --block do not apply with --learn, which allows everything and logs it");
     if (filtered()) open_log();
+    if (has_name_rules() || learn_mode) read_nameservers();
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("no_new_privs");
     find_host_command(cwd);

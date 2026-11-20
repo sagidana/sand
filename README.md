@@ -222,9 +222,8 @@ Run the thing to completion, then write the profile from the log:
     2026-10-25 09:14:03 sand[4201]: lookup of files.pythonhosted.org
     2026-10-25 09:14:03 sand[4201]: allowed connection to 146.75.28.223 port 443
 
-Lookups are read from the queries the command sends, with the same
-limits as for name rules below; a program with its own resolver that
-sends over a connected socket shows only addresses. `--allow` and
+Lookups are logged by the forwarder described under Names below,
+with the same limits: a lookup over HTTPS shows only addresses. `--allow` and
 `--block` do not apply in learn mode and are refused after it;
 `--learn net` after rules drops them, and `--net none` after it turns
 it off. Learn mode uses the same filter as rules, so it cannot run
@@ -233,34 +232,51 @@ far; the filesystem is decided once, at startup, with nothing to watch.
 
 ### Names
 
-A rule written as a name stands for the addresses the name resolves
-to, looked up by `sand` itself through the `/etc/hosts` and
-`/etc/resolv.conf` the command sees. The first name rule also lets
-port 53 through to the nameservers in `/etc/resolv.conf`, and to
-nothing else, since a name rule without lookups is dead; a `block :53`
-written after it still wins. `*.NAME` covers the name and anything
-below it.
+A rule written as a name stands for the addresses the command is told
+the name has. `sand` looks nothing up itself: the command's lookups
+pass through it, and when an answer comes back for a name a rule
+covers, the addresses in that answer are what the rule opens or
+blocks. A name the command never asked for opens nothing. The first
+name rule also lets port 53 through to the nameservers in
+`/etc/resolv.conf`, and to nothing else, since a name rule without
+lookups is dead; a `block :53` written after it still wins. `*.NAME`
+covers the name and anything below it.
 
     sand --net host --allow pypi.org:443 --allow files.pythonhosted.org:443 pip install requests
     sand --net host --allow '*.github.com:443' --allow '*.githubusercontent.com:443' git pull
 
-Addresses are learned two ways. When the command connects to an
-address no rule settles, every name in the rules is resolved and the
-call waits for it. And a lookup the broker sees names what to resolve
-next time: that is how `*.github.com` comes to know `api.github.com`.
-Learned addresses are kept for five minutes, then resolved again.
+The lookups pass through a forwarder in the sandbox's init. A
+`connect` to a nameserver of `/etc/resolv.conf`, UDP or TCP, is made
+to the forwarder instead, which sends each query on to that
+nameserver and each answer back, unchanged, and reads both. It does
+not matter how the program writes the query, so glibc, Go's own
+resolver, c-ares and the rest are all seen. The command sees the
+forwarder as the peer of that socket: another port on the
+nameserver's own address when that is an address of this machine
+(systemd-resolved's 127.0.0.53, a local cache, WSL), otherwise a port
+on 127.0.0.1. A resolver that compares where an answer comes from
+with the server it asked does not take the forwarder's answers and
+its lookups time out: c-ares (Node's `dns.resolve`, gRPC) compares
+the address, so it works in the first case and not in the second, and
+its newest versions compare the port too.
+A program that sends each query with the nameserver's address
+(`sendto`, as musl does) checks where the answer comes from, so its
+query goes out as written; for a name a rule covers `sand` first puts
+the same query to the nameserver itself and learns from that answer,
+which makes such a lookup take two round trips. Learned addresses are
+kept for an hour.
 
 What a name rule is not: a check on the name a connection is for. The
-broker judges addresses, and an address allowed for one name is open
-to every site served on it, which on a shared CDN is many. `block
-NAME` only covers the addresses the name resolves to; a program can
-still connect to them by address. The broker sees a lookup only when
-the query is sent with an address or as a batch (glibc's parallel A
-and AAAA lookup, musl); a query written with `send(2)` on a connected
-socket, as by Go's own resolver or a single-type lookup, is not seen,
-and a `*.NAME` rule learns nothing from it, while a name written out
-in a rule works either way. Lookups over TCP or HTTPS are not seen.
-`--rw` on `/etc/hosts` hands the command the rule table.
+broker judges addresses, and once an allowed name has been looked up
+its addresses are open to every site served on them, which on a
+shared CDN is many. `block NAME` only covers the addresses in the
+answers the command got; a program can still reach them if it learns
+the address some other way. What the forwarder does not see teaches a
+name rule nothing: a name in `/etc/hosts`, which sends no query (write
+its address instead); a lookup over HTTPS or TLS; a query to a server
+that is not in `/etc/resolv.conf`; a resolver service reached over a
+unix socket. A program holding on to an address for more than an hour
+without asking again finds it closed.
 
 How it works: the command runs under a seccomp filter that hands
 `connect`, `bind`, `listen`, `sendmsg`, `sendmmsg` and address-carrying

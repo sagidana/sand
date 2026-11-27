@@ -248,8 +248,8 @@ and a line in the log names the address and what decided it, the block
 rule or the absence of a matching allow. A lookup of a name no rule
 covers is logged once as well, so the rule to add is in the log:
 
-    2026-10-25 09:12:41 sand[4123]: lookup of registry.npmjs.org matches no rule
-    2026-10-25 09:12:41 sand[4123]: blocked connection to 104.16.1.35 port 443 (no allow rule or allowed name matches)
+    2026-10-25 09:12:41 sand[4123]: refused lookup of registry.npmjs.org (no rule names it)
+    2026-10-25 09:12:44 sand[4123]: blocked connection to 104.16.1.35 port 443 (no allow rule or allowed name matches)
 
     sand --net host --allow :53 --allow :443 pip install requests
     sand --net host --block :25 ./app
@@ -305,6 +305,28 @@ covers the name and anything below it.
     sand --net host --allow pypi.org:443 --allow files.pythonhosted.org:443 pip install requests
     sand --net host --allow '*.github.com:443' --allow '*.githubusercontent.com:443' git pull
 
+Under an `--allow`, the names in the rules are also the only ones the
+command can look up. A lookup is itself a message, to the nameserver
+and to every server that one asks, and a name is room enough to carry
+data out; so a query for a name no rule covers, of any record type, a
+reverse lookup included, is not passed on. The forwarder answers it
+with "no such name", which a resolver takes as final, and logs the
+name once. What is sent to a nameserver and is not a query goes
+nowhere. A program whose every lookup should pass says so with a rule
+of its own for the port, which is then an address rule like any other
+and its traffic is not read:
+
+    sand --net host --allow pypi.org:443 --allow :53 ./tool
+
+With `--allow :53` a lookup no rule covers is answered, logged as
+`lookup of NAME matches no rule`, and its addresses stay closed. Rules
+that only block do not hold lookups to anything, and neither does
+`--learn net`. Things to know when a profile mixes names and addresses:
+`--allow 10.0.0.0/8 --allow pypi.org:443` reaches `10.1.2.3` but can no
+longer look up `build.internal` to find it; name it, or add `:53`.
+Service records live under names of their own (`_ldap._tcp.example.com`),
+which `*.example.com` covers and `example.com` does not.
+
 The lookups pass through a forwarder in the sandbox's init. A
 `connect` to a nameserver of `/etc/resolv.conf`, UDP or TCP, is made
 to the forwarder instead, which sends each query on to that
@@ -323,13 +345,20 @@ A program that sends each query with the nameserver's address
 (`sendto`, as musl does) checks where the answer comes from, so its
 query goes out as written; for a name a rule covers `sand` first puts
 the same query to the nameserver itself and learns from that answer,
-which makes such a lookup take two round trips. Learned addresses are
-kept for an hour.
+which makes such a lookup take two round trips. A query of that kind
+for a name no rule covers is not sent, and since nothing can answer in
+the nameserver's place, that resolver waits out its timeout before it
+gives up. A socket the forwarder cannot stand in for (see the log line
+`no forwarder for nameserver`) is refused the nameserver altogether
+while lookups are held to the rules. Learned addresses are kept for an
+hour.
 
 What a name rule is not: a check on the name a connection is for. The
 broker judges addresses, and once an allowed name has been looked up
 its addresses are open to every site served on them, which on a
-shared CDN is many. `block NAME` only covers the addresses in the
+shared CDN is many. Nor is the limit on lookups a limit on what a
+covered name can carry: `*.example.com` lets any text through as a
+label below it, to whoever runs that zone. `block NAME` only covers the addresses in the
 answers the command got; a program can still reach them if it learns
 the address some other way. What the forwarder does not see teaches a
 name rule nothing: a name in `/etc/hosts`, which sends no query (write

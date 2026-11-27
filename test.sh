@@ -388,8 +388,16 @@ ok" \
         --net host --block 127.0.0.0/8 bash -c "$connect"
     expect "a blocked address says no allow rule matched" 1 "*blocked connection to 127.0.0.1 port $PORT (no allow rule matches)*" \
         --net host --allow :1 bash -c "$connect"
-    expect "a name rule lets port 53 through to the nameservers" 0 "1" \
+    ask="import socket, sys; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); q=b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00' + b''.join(bytes([len(p)]) + p.encode() for p in sys.argv[1].split('.')) + b'\\x00\\x00\\x01\\x00\\x01'; print(u.sendto(q, ('$NS', 53)))"
+    expect "a name rule lets a query for its name through to the nameservers" 0 "27" \
+        --net host --allow localhost:1 python3 -c "$ask" localhost
+    expect "and no query for another name" 1 "*refused lookup of example.com (no rule names it)*unreachable*" \
+        --net host --allow localhost:1 python3 -c "$ask" example.com
+    expect "and nothing that is not a query" 1 "*unreachable*" \
         --net host --allow localhost:1 python3 -c "import socket; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); print(u.sendto(b'x', ('$NS', 53)))"
+    expect "--allow :53 beside a name rule lets any query through" 0 "*lookup of example.com matches no rule
+29" \
+        --net host --allow localhost:1 --allow :53 python3 -c "$ask" example.com
     expect "and to no other port" 1 "*blocked connection to $NS port 54*" \
         --net host --allow localhost:1 python3 -c "import socket; u=socket.socket(socket.$FAM, socket.SOCK_DGRAM); print(u.sendto(b'x', ('$NS', 54)))"
     expect "a non-blocking connect is blocked by name too" 0 "*blocked connection*101*" \
@@ -548,7 +556,7 @@ PY
         --net host --allow web.example.test:1 python3 -c "$conn" web.example.test PORT
     dns_case "an allowed name's address is closed until the name is looked up" 1 "*blocked connection to 127.0.0.2 port * (no allow rule or allowed name matches)*" \
         --net host --allow web.example.test:PORT python3 -c "$conn" 127.0.0.2 PORT
-    dns_case "looking up another name does not open an allowed one" 1 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+    dns_case "a name no rule covers is not looked up" 1 "*refused lookup of api.example.test (no rule names it)*" \
         --net host --allow web.example.test:PORT python3 -c "$conn" api.example.test PORT
     dns_case "block by name" 1 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
         --net host --block web.example.test python3 -c "$conn" web.example.test PORT
@@ -558,8 +566,10 @@ PY
         --net host --allow web.example.test:PORT python3 -c "$nbname" web.example.test PORT
     dns_case "*.NAME learns from lookups" 0 "connected" \
         --net host --allow '*.example.test:PORT' python3 -c "$conn" web.example.test PORT
-    dns_case "a lookup no rule covers is announced" 1 "*lookup of web.example.test matches no rule*blocked connection to 127.0.0.2*" \
-        --net host --allow api.example.test:PORT python3 -c "$conn" web.example.test PORT
+    dns_case "with --allow :53 a name no rule covers is looked up, announced, and blocked" 1 "*lookup of web.example.test matches no rule*blocked connection to 127.0.0.2*" \
+        --net host --allow api.example.test:PORT --allow :53 python3 -c "$conn" web.example.test PORT
+    dns_case "a block by name alone refuses no lookup" 0 "connected" \
+        --net host --block web.example.test python3 -c "$conn" api.example.test PORT
     dns_case "block below a wildcard" 1 "*(block web.example.test)*" \
         --net host --allow '*.example.test:PORT' --block web.example.test python3 -c "$conn" web.example.test PORT
     dns_case "block below a wildcard leaves the rest" 0 "connected" \
@@ -600,8 +610,12 @@ print("connected", ip)'
         --net host --allow web.example.test:PORT python3 -c "$query" tcp web.example.test PORT
     dns_case "*.NAME learns from a query on a connected socket" 0 "connected 127.0.0.3" \
         --net host --allow '*.example.test:PORT' python3 -c "$query" plain api.example.test PORT
-    dns_case "a query for another name opens nothing" 1 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+    dns_case "a query for another name on a connected socket is refused" 1 "*refused lookup of api.example.test (no rule names it)*" \
         --net host --allow web.example.test:PORT python3 -c "$query" plain api.example.test PORT
+    dns_case "a query for another name over TCP is refused" 1 "*refused lookup of api.example.test (no rule names it)*" \
+        --net host --allow web.example.test:PORT python3 -c "$query" tcp api.example.test PORT
+    dns_case "a query for another name sent with an address is not sent" 1 "*refused lookup of api.example.test (no rule names it)*unreachable*" \
+        --net host --allow web.example.test:PORT python3 -c "$query" named api.example.test PORT
     dns_case "block by name after a query on a connected socket" 1 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
         --net host --block web.example.test python3 -c "$query" plain web.example.test PORT
     dns_case "--learn net logs a lookup on a connected socket" 0 "*lookup of web.example.test
@@ -632,7 +646,7 @@ print("connected", ip)'
         "${allow[@]}" curl -sS --max-time 10 $url
     stack_case curl "curl -4 reaches an allowed name" 0 "hello" \
         "${allow[@]}" curl -4 -sS --max-time 10 $url
-    stack_case curl "curl is kept from another name" 7 "*lookup of api.example.test matches no rule*blocked connection to 127.0.0.3*" \
+    stack_case curl "curl is kept from another name" 6 "*refused lookup of api.example.test (no rule names it)*" \
         "${allow[@]}" curl -sS --max-time 10 $other
     stack_case curl "curl is blocked from a blocked name" 7 "*blocked connection to 127.0.0.2 port * (block web.example.test)*" \
         --net host --block web.example.test curl -sS --max-time 10 $url
@@ -640,7 +654,7 @@ print("connected", ip)'
         "${allow[@]}" wget -q -T 10 -t 1 -O - $url
     stack_case nc "nc reaches an allowed name" 0 "*" \
         "${allow[@]}" nc -z -w 10 web.example.test PORT
-    stack_case nc "nc is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+    stack_case nc "nc is kept from another name" 1 "*refused lookup of api.example.test (no rule names it)*" \
         "${allow[@]}" nc -z -w 10 api.example.test PORT
     stack_case bash "bash /dev/tcp reaches an allowed name" 0 "connected" \
         "${allow[@]}" bash -c 'exec 3<>/dev/tcp/web.example.test/PORT && echo connected'
@@ -658,7 +672,7 @@ async def main():
     await asyncio.wait_for(asyncio.open_connection(sys.argv[1], int(sys.argv[2])), 10)
     print("connected")
 asyncio.run(main())' web.example.test PORT
-    stack_case python3 "python is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+    stack_case python3 "python is kept from another name" 1 "*refused lookup of api.example.test (no rule names it)*" \
         "${allow[@]}" python3 -c "$conn" api.example.test PORT
     stack_case perl "perl reaches an allowed name" 0 "connected" \
         "${allow[@]}" perl -MIO::Socket::INET -e 'IO::Socket::INET->new(PeerAddr => $ARGV[0], PeerPort => $ARGV[1], Timeout => 10) or die "$@\n"; print "connected\n"' web.example.test PORT
@@ -668,7 +682,7 @@ asyncio.run(main())' web.example.test PORT
         "${allow[@]}" node -e 'require("dns").resolve4(process.argv[1], (e, a) => { if (e) { console.log(e.code); process.exit(1); } const s = require("net").connect(+process.argv[2], a[0], () => { console.log("connected"); process.exit(0); }); s.on("error", e => { console.log(e.code); process.exit(1); }); }); setTimeout(() => process.exit(2), 10000);' web.example.test PORT
     stack_case node "node fetch reaches an allowed name" 0 "hello" \
         "${allow[@]}" node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(10000) }).then(r => r.text()).then(t => { process.stdout.write(t); process.exit(0); }, e => { console.log(String(e.cause || e)); process.exit(1); });' $url
-    stack_case node "node is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+    stack_case node "node is kept from another name" 1 "*refused lookup of api.example.test (no rule names it)*" \
         "${allow[@]}" node -e 'const s = require("net").connect(+process.argv[2], process.argv[1], () => { console.log("connected"); process.exit(0); }); s.on("error", e => { console.log(e.code); process.exit(1); }); setTimeout(() => process.exit(2), 10000);' api.example.test PORT
     cat > "$WORK/Reach.java" <<'JAVA'
 import java.net.InetSocketAddress;
@@ -698,7 +712,7 @@ JAVA
         "${allow[@]}" java -XX:-UsePerfData Reach.java socket web.example.test PORT
     stack_case java "java HttpClient reaches an allowed name" 0 "hello" \
         "${allow[@]}" java -XX:-UsePerfData Reach.java http $url
-    stack_case java "java is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+    stack_case java "java is kept from another name" 1 "*refused lookup of api.example.test (no rule names it)*" \
         "${allow[@]}" java -XX:-UsePerfData Reach.java socket api.example.test PORT
     rm -f "$WORK/Reach.java"
     # Go: its own resolver writes the query on a connected socket; with
@@ -747,7 +761,7 @@ go 1.18
                 "${allow[@]}" ./reach dial web.example.test PORT
             stack_case go "go net/http reaches an allowed name" 0 "hello" \
                 "${allow[@]}" ./reach get $url
-            stack_case go "go is kept from another name" 1 "*blocked connection to 127.0.0.3*" \
+            stack_case go "go is kept from another name" 1 "*refused lookup of api.example.test (no rule names it)*" \
                 "${allow[@]}" ./reach dial api.example.test PORT
             rm -f "$WORK/reach"
         else

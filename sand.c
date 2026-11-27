@@ -23,7 +23,10 @@
  * name stands for the addresses the command is told the name has: a
  * connect to a nameserver is made to a forwarder in init instead, which
  * passes queries and answers on and keeps the addresses of every name
- * a rule covers in a table. Sand looks nothing up on its own.
+ * a rule covers in a table. Sand looks nothing up on its own. Under an
+ * allow rule the forwarder also holds lookups to those names: a query
+ * for any other is answered "no such name" and goes nowhere, unless
+ * the user opened the nameserver's port with a rule of their own.
  *
  * Process layout:
  *   sand (host)  ->  init (pid 1 in the sandbox)  ->  command
@@ -222,6 +225,7 @@ struct learned {
 #define REPORT_NAME 1
 #define REPORT_ADDRS 2
 #define REPORT_SEEN 4
+#define REPORT_REFUSED 8
 
 /* One message from a child of init to init; under PIPE_BUF, so written
  * whole. */
@@ -1248,10 +1252,10 @@ static int announce(const char *name)
     return 1;
 }
 
-/* In init: a name the command asked a resolver for. In learn mode it
- * is logged once. Otherwise one no rule covers is logged once, since
- * under an allow rule its addresses will be blocked and the name is
- * what the user needs to see. */
+/* In init: a name the command asked a resolver for, and was let ask.
+ * In learn mode it is logged once. Otherwise one no rule covers is
+ * logged once, since under an allow rule its addresses will be blocked
+ * and the name is what the user needs to see. */
 static void remember_name(const char *name)
 {
     if (learn_mode) {
@@ -1301,6 +1305,7 @@ static void apply_report(const struct report *rep)
     if (rep->kind == REPORT_NAME) remember_name(rep->name);
     if (rep->kind == REPORT_SEEN) remember_seen(rep->src, rep->family[0], rep->addr[0], rep->port);
     if (rep->kind == REPORT_ADDRS) remember_addrs(rep);
+    if (rep->kind == REPORT_REFUSED && announce(rep->name)) logline("refused lookup of %s (no rule names it)", rep->name);
 }
 
 /* Record something seen: here in init, or sent to init from a child of
@@ -1497,7 +1502,7 @@ static int ip_parts(const struct sockaddr_storage *ss, socklen_t len, int src, i
 
 /* Which nameserver a destination is, port 53 on its address, among
  * those the forwarder stands in for; -1 for any other destination. */
-static int nameserver_of(const struct sockaddr_storage *ss, socklen_t len)
+static int resolver_of(const struct sockaddr_storage *ss, socklen_t len)
 {
     const unsigned char *addr;
     const unsigned char *match;
@@ -1508,10 +1513,19 @@ static int nameserver_of(const struct sockaddr_storage *ss, socklen_t len)
     if (!ip_parts(ss, len, 0, &family, &addr, &match, &port)) return -1;
     if (port != 53) return -1;
     for (i = 0; i < nameserver_count; i++) {
-        if (nameservers[i].udp < 0 || nameservers[i].family != family) continue;
+        if (nameservers[i].family != family) continue;
         if (memcmp(nameservers[i].addr, match, addr_len(family)) == 0) return i;
     }
     return -1;
+}
+
+/* The same, for a nameserver the forwarder stands in for. */
+static int nameserver_of(const struct sockaddr_storage *ss, socklen_t len)
+{
+    int ns = resolver_of(ss, len);
+
+    if (ns < 0 || nameservers[ns].udp < 0) return -1;
+    return ns;
 }
 
 /* An address and port as a socket address of the given family, an IPv4
@@ -1550,8 +1564,8 @@ static socklen_t forwarder_addr(int domain, int ns, int port, struct sockaddr_st
 
 /* Walk the rules for one address: the verdict, and in *last the rule
  * that decided it or -1 for the default. A name rule matches through
- * the learned table. */
-static int walk_rules(int src, int family, const unsigned char *addr, int port, int *last)
+ * the learned table. With WRITTEN only the rules the user wrote count. */
+static int walk_rules(int src, int family, const unsigned char *addr, int port, int *last, int written)
 {
     int allowed = 1;
     int i;
@@ -1560,6 +1574,7 @@ static int walk_rules(int src, int family, const unsigned char *addr, int port, 
     if (deny_by_default(src)) allowed = 0;
     for (i = 0; i < rule_count; i++) {
         if (rules[i].src != src) continue;
+        if (written && rules[i].implicit) continue;
         if (port < rules[i].port_lo || port > rules[i].port_hi) continue;
         if (rules[i].name != NULL) {
             if (!learned_has(i, family, addr)) continue;
@@ -1570,6 +1585,35 @@ static int walk_rules(int src, int family, const unsigned char *addr, int port, 
         *last = i;
     }
     return allowed;
+}
+
+/* Whether lookups through nameserver K are held to the names in the
+ * rules. They are when the nameserver is open only because a name rule
+ * needs it: a query is a message to whoever runs the nameserver and
+ * whoever it asks in turn, and under an allow rule the command sends
+ * none but those the rules name. A rule the user wrote that opens the
+ * nameserver's port 53, such as --allow :53, lets every lookup pass. */
+static int lookups_limited(int k)
+{
+    int last;
+
+    if (learn_mode || !has_name_rules() || !deny_by_default(0)) return 0;
+    return !walk_rules(0, nameservers[k].family, nameservers[k].addr, 53, &last, 1);
+}
+
+/* Turn a query dns_read accepted into the answer "no such name", in
+ * place: the header and the question, nothing after them. A resolver
+ * takes that as final, where "refused" would send it to the next
+ * nameserver and round again. Returns the answer's length. */
+static size_t refuse_query(unsigned char *msg)
+{
+    size_t off = 12;
+
+    while (msg[off] != 0) off += 1 + msg[off];
+    msg[2] = 0x80 | (msg[2] & 0x01);
+    msg[3] = 0x80 | 3;
+    memset(msg + 6, 0, 6);
+    return off + 5;
 }
 
 /* The log line for a blocked call: the address, and what decided it,
@@ -1616,7 +1660,7 @@ static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
         note(&rep);
         return 1;
     }
-    allowed = walk_rules(src, family, match, port, &last);
+    allowed = walk_rules(src, family, match, port, &last, 0);
     if (!allowed) explain_block(src, family, addr, port, last);
     return allowed;
 }
@@ -1726,6 +1770,7 @@ static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *r
     struct sockaddr_storage ss;
     socklen_t len = req->notif.data.args[2];
     int is_bind = req->notif.data.nr == __NR_bind;
+    int ns;
     int r;
 
     memset(&ss, 0, sizeof(ss));
@@ -1742,7 +1787,17 @@ static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *r
         resp->error = blocked_error(req, is_bind);
         return;
     }
-    if (!is_bind) len = redirect_lookup(req, &ss, len);
+    if (!is_bind) {
+        ns = resolver_of(&ss, len);
+        len = redirect_lookup(req, &ss, len);
+        /* Still the nameserver: a socket the forwarder cannot stand in
+         * for, whose queries would go out unread. */
+        if (ns >= 0 && lookups_limited(ns) && resolver_of(&ss, len) == ns) {
+            logline("blocked a connection to the nameserver that cannot pass through the forwarder");
+            resp->error = -ENETUNREACH;
+            return;
+        }
+    }
     if (is_bind) {
         r = bind(req->sock, (struct sockaddr *)&ss, len);
     } else {
@@ -1833,8 +1888,11 @@ static void shadow_lookup(int ns, const unsigned char *msg, size_t len)
  * comes from, so the forwarder cannot stand in. For a name a rule
  * covers the same query is put to the forwarder first, which is how
  * its addresses get learned; that waits, so it is a worker's job. Any
- * other name is only noted for the log. Returns 0 to go on with the
- * send, or -EAGAIN after asking for a worker. */
+ * other name is noted for the log, or where lookups are held to the
+ * rules not sent at all: nothing can answer on that socket in the
+ * nameserver's place, so the resolver waits out its timeout. Returns
+ * 0 to go on with the send, -EAGAIN after asking for a worker, or the
+ * error of a send that is refused. */
 static int watch_lookup(const struct request *req, const struct sockaddr_storage *ss, socklen_t len, const unsigned char *msg, size_t msg_len)
 {
     struct report rep;
@@ -1842,12 +1900,20 @@ static int watch_lookup(const struct request *req, const struct sockaddr_storage
     int type;
     int response;
     int qtype;
+    int limited;
     int ns;
 
-    ns = nameserver_of(ss, len);
+    ns = resolver_of(ss, len);
     if (ns < 0) return 0;
-    if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0 || type != SOCK_DGRAM) return 0;
-    if (!dns_read(msg, msg_len, &rep, &response, &qtype) || response) return 0;
+    limited = lookups_limited(ns);
+    if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0 || type != SOCK_DGRAM) return limited ? -ENETUNREACH : 0;
+    if (!dns_read(msg, msg_len, &rep, &response, &qtype) || response) return limited ? -ENETUNREACH : 0;
+    if (limited && !name_covered(rep.name)) {
+        rep.kind = REPORT_REFUSED;
+        note(&rep);
+        return -ENETUNREACH;
+    }
+    if (nameservers[ns].udp < 0) return 0;
     if (qtype != 1 && qtype != 28) return 0;
     if (learn_mode || !name_covered(rep.name)) {
         rep.kind = REPORT_NAME;
@@ -2239,7 +2305,9 @@ static unsigned char dns_buf[65535];
 
 /* Datagrams waiting on a nameserver's UDP socket: each goes on to the
  * nameserver from a socket of its own, which the answer comes back to.
- * The name asked for is noted for the log. */
+ * The name asked for is noted for the log. Where lookups are held to
+ * the rules, a query for a name none covers is answered here with "no
+ * such name", and what is not a query is dropped. */
 static void forward_query(int k)
 {
     struct nameserver *ns = &nameservers[k];
@@ -2251,6 +2319,7 @@ static void forward_query(int k)
     ssize_t n;
     int response;
     int qtype;
+    int query;
     int round;
     int fd;
 
@@ -2258,7 +2327,19 @@ static void forward_query(int k)
         client_len = sizeof(client);
         n = recvfrom(ns->udp, dns_buf, sizeof(dns_buf), 0, (struct sockaddr *)&client, &client_len);
         if (n < 0) return;
-        if (dns_read(dns_buf, n, &rep, &response, &qtype) && !response && (qtype == 1 || qtype == 28)) remember_name(rep.name);
+        query = dns_read(dns_buf, n, &rep, &response, &qtype) && !response;
+        if (lookups_limited(k)) {
+            if (!query) continue;
+            if (!name_covered(rep.name)) {
+                rep.kind = REPORT_REFUSED;
+                apply_report(&rep);
+                n = refuse_query(dns_buf);
+                sendto(ns->udp, dns_buf, n, 0, (struct sockaddr *)&client, client_len);
+                continue;
+            }
+        } else if (query && (qtype == 1 || qtype == 28)) {
+            remember_name(rep.name);
+        }
         fd = socket(ns->family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) continue;
         len = upstream_addr(k, &up);
@@ -2305,16 +2386,24 @@ struct stream {
     size_t len;
 };
 
+static int send_all(int fd, const unsigned char *data, size_t n);
+
 /* Add bytes to one direction of a stream and note what each complete
  * message says: the name in a query from the command, the addresses in
- * an answer from the nameserver. */
-static void stream_feed(struct stream *st, const unsigned char *data, size_t n, int from_command)
+ * an answer from the nameserver. With UPSTREAM, the command's side
+ * where lookups are held to the rules, the messages are also passed on
+ * from here, one by one: a query for a name a rule covers to UPSTREAM,
+ * "no such name" back to CLIENT for any other, and what is not a query
+ * nowhere. Returns -1 when that fails. */
+static int stream_feed(struct stream *st, const unsigned char *data, size_t n, int from_command, int client, int upstream)
 {
     struct report rep;
     size_t take;
     size_t size;
+    size_t answer;
     int response;
     int qtype;
+    int query;
 
     while (n > 0) {
         take = sizeof(st->buf) - st->len;
@@ -2327,7 +2416,19 @@ static void stream_feed(struct stream *st, const unsigned char *data, size_t n, 
             if (st->len < 2) break;
             size = (st->buf[0] << 8) | st->buf[1];
             if (st->len < 2 + size) break;
-            if (dns_read(st->buf + 2, size, &rep, &response, &qtype)) {
+            query = dns_read(st->buf + 2, size, &rep, &response, &qtype);
+            if (upstream >= 0) {
+                if (query && !response && name_covered(rep.name)) {
+                    if (send_all(upstream, st->buf, 2 + size) < 0) return -1;
+                } else if (query && !response) {
+                    rep.kind = REPORT_REFUSED;
+                    note(&rep);
+                    answer = refuse_query(st->buf + 2);
+                    st->buf[0] = answer >> 8;
+                    st->buf[1] = answer & 0xff;
+                    if (send_all(client, st->buf, 2 + answer) < 0) return -1;
+                }
+            } else if (query) {
                 if (from_command && !response && (qtype == 1 || qtype == 28)) {
                     rep.kind = REPORT_NAME;
                     note(&rep);
@@ -2341,6 +2442,7 @@ static void stream_feed(struct stream *st, const unsigned char *data, size_t n, 
             st->len -= 2 + size;
         }
     }
+    return 0;
 }
 
 static int send_all(int fd, const unsigned char *data, size_t n)
@@ -2370,6 +2472,7 @@ static void relay_stream(int client, int k)
     ssize_t n;
     int fd[2];
     int open_sides = 2;
+    int limited = lookups_limited(k);
     int ready;
     int i;
 
@@ -2399,7 +2502,11 @@ static void relay_stream(int client, int k)
                 open_sides--;
                 continue;
             }
-            stream_feed(&streams[i], buf, n, i == 0);
+            if (i == 0 && limited) {
+                if (stream_feed(&streams[i], buf, n, 1, fd[0], fd[1]) < 0) return;
+                continue;
+            }
+            stream_feed(&streams[i], buf, n, i == 0, -1, -1);
             if (send_all(fd[1 - i], buf, n) < 0) return;
         }
     }

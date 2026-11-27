@@ -269,8 +269,53 @@ PY
         --net host --allow :$PORT python3 -c "import socket; u=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); print(u.sendto(b'x', ('127.0.0.1', $PORT)))"
     expect "sendmsg on a connected tcp socket passes" 0 "3" \
         --net host --allow :$PORT python3 -c "import socket; t=socket.socket(); t.connect(('127.0.0.1', $PORT)); print(t.sendmsg([b'abc']))"
-    expect "filtered inside filtered is refused" 1 "*cannot be used inside*" \
-        --net host --block all --ro "$SAND" "$SAND" --net host --block all true
+    # Rules inside rules: the inner sand hands its rules to the outer
+    # one's broker, and a call has to pass both. The inner log is the
+    # same file here, so its lines show up in the output.
+    inner=(--ro "$SAND" --rw "$T" --env SAND_LOG "$SAND" --net host)
+    expect "rules inside rules: what both allow passes" 0 "connected" \
+        --net host --allow :$PORT "${inner[@]}" --allow :$PORT bash -c "$connect"
+    expect "rules inside rules: the inner ones narrow" 1 "*sand\[*\]: blocked connection to 127.0.0.1 port $PORT (no allow rule matches)*unreachable*" \
+        --net host --allow :$PORT "${inner[@]}" --allow :1 bash -c "$connect"
+    expect "rules inside rules: the inner ones cannot widen" 1 "*blocked connection to 127.0.0.1 port $PORT (block all)*unreachable*" \
+        --net host --block all "${inner[@]}" --allow :$PORT bash -c "$connect"
+    expect "rules inside rules: a block inside names its rule" 1 "*blocked connection to 127.0.0.1 port $PORT (block :$PORT)*" \
+        --net host --allow :$PORT "${inner[@]}" --block :$PORT bash -c "$connect"
+    expect "the inner rules end with the inner sandbox" 0 "connected" \
+        --net host --allow :$PORT --ro "$SAND" bash -c "'$SAND' --net host --allow :1 true; $connect"
+    expect "the inner rules do not reach the sandbox around" 0 "connected" \
+        --net host --allow :$PORT --ro "$SAND" bash -c "'$SAND' --net host --allow :1 sleep 1 & sleep 0.3; $connect"
+    expect "--learn net inside rules logs what passes them" 0 "*allowed connection to 127.0.0.1 port $PORT
+connected" \
+        --net host --allow :$PORT "${inner[@]:0:7}" --learn net bash -c "$connect"
+    expect "--learn net inside rules does not pass what they block" 1 "*blocked connection to 127.0.0.1 port $PORT (block all)*" \
+        --net host --block all "${inner[@]:0:7}" --learn net bash -c "$connect"
+    expect "rules three deep" 1 "*blocked connection to 127.0.0.1 port $PORT (block :$PORT)*" \
+        --net host --allow :$PORT "${inner[@]}" --allow 127.0.0.0/8 "${inner[@]}" --block :$PORT bash -c "$connect"
+    expect "rules three deep, all allowing" 0 "connected" \
+        --net host --allow :$PORT "${inner[@]}" --allow 127.0.0.0/8 "${inner[@]}" --allow :$PORT bash -c "$connect"
+    expect "a layer of rules from what is no sandbox's init is refused" 0 "Operation not permitted" \
+        --net host --allow :$PORT python3 -c 'import socket, struct
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+try: print(s.sendto(struct.pack("IIiiii", 0x73616e64, 428, 1, 2, 1, 0), "\0sand"))
+except OSError as e: print(e.strerror)'
+    expect "a malformed layer of rules is refused, and the sandbox goes on" 0 "Protocol error connected" \
+        --net host --allow :$PORT python3 -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+try: s.sendto(b"x" * 5000, "\0sand")
+except OSError as e: print(e.strerror, end=" ")
+socket.create_connection(("127.0.0.1", int(sys.argv[1]))); print("connected")' $PORT
+    # A network of its own is not the one the rules are about.
+    expect "a private network inside rules is left alone" 0 "tcp udp abstract" \
+        --net host --allow :1 --ro "$SAND" "$SAND" python3 -c 'import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+socket.create_connection(s.getsockname()); print("tcp", end=" ")
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.1", 0))
+socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", u.getsockname()); u.recv(1); print("udp", end=" ")
+a = socket.socket(socket.AF_UNIX); a.bind("\0own"); a.listen()
+socket.socket(socket.AF_UNIX).connect("\0own"); print("abstract")'
+    expect "and the host network beside it is still judged" 1 "*blocked connection to 127.0.0.1 port $PORT*unreachable*" \
+        --net host --allow :1 --ro "$SAND" bash -c "'$SAND' true; $connect"
     expect "unfiltered inside filtered keeps outer rules" 1 "*unreachable*" \
         --net host --block all --ro "$SAND" "$SAND" --net host bash -c "$connect"
     profile pinned "net host" "allow 127.0.0.1:$PORT"
@@ -570,6 +615,24 @@ PY
         --net host --allow api.example.test:PORT --allow :53 python3 -c "$conn" web.example.test PORT
     dns_case "a block by name alone refuses no lookup" 0 "connected" \
         --net host --block web.example.test python3 -c "$conn" api.example.test PORT
+    # Names in rules inside rules: each sandbox learns for its own
+    # rules, and a lookup has to be one both let out.
+    inner=(--ro "$SAND" --rw "$T" --env SAND_LOG "$SAND" --net host)
+    both=(--net host --allow web.example.test:PORT --allow api.example.test:PORT)
+    dns_case "a name both sandboxes allow is reached from the inner one" 0 "connected" \
+        "${both[@]}" "${inner[@]}" --allow web.example.test:PORT python3 -c "$conn" web.example.test PORT
+    dns_case "a name only the outer sandbox allows is not looked up from the inner one" 1 "*refused lookup of api.example.test (no rule names it)*" \
+        "${both[@]}" "${inner[@]}" --allow web.example.test:PORT python3 -c "$conn" api.example.test PORT
+    dns_case "a name only the inner sandbox allows is not looked up either" 1 "*refused lookup of api.example.test (no rule names it)*" \
+        --net host --allow web.example.test:PORT "${inner[@]}" --allow '*.example.test:PORT' python3 -c "$conn" api.example.test PORT
+    dns_case "names inside address rules" 0 "connected" \
+        --net host --allow 127.0.0.0/8 "${inner[@]}" --allow web.example.test:PORT python3 -c "$conn" web.example.test PORT
+    dns_case "names inside address rules hold lookups to the inner rules" 1 "*refused lookup of api.example.test (no rule names it)*" \
+        --net host --allow 127.0.0.0/8 "${inner[@]}" --allow web.example.test:PORT python3 -c "$conn" api.example.test PORT
+    dns_case "addresses inside name rules: the outer names still open" 0 "connected" \
+        --net host --allow web.example.test:PORT "${inner[@]}" --allow 127.0.0.0/8 python3 -c "$conn" web.example.test PORT
+    dns_case "an inner sandbox's lookup does not open the name for it alone" 1 "*blocked connection to 127.0.0.2 port * (no allow rule or allowed name matches)*" \
+        "${both[@]}" "${inner[@]}" --allow api.example.test:PORT python3 -c "$conn" 127.0.0.2 PORT
     dns_case "block below a wildcard" 1 "*(block web.example.test)*" \
         --net host --allow '*.example.test:PORT' --block web.example.test python3 -c "$conn" web.example.test PORT
     dns_case "block below a wildcard leaves the rest" 0 "connected" \

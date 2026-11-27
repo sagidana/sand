@@ -28,6 +28,12 @@
  * for any other is answered "no such name" and goes nowhere, unless
  * the user opened the nameserver's port with a rule of their own.
  *
+ * The kernel allows one such filter with a listener per chain of
+ * processes, so a sand with rules that is started inside another does
+ * not filter: its init hands the rules to the init above, which keeps
+ * them as a further layer for the processes of that inner sandbox. A
+ * call has to pass every layer around it. See the note at struct layer.
+ *
  * Process layout:
  *   sand (host)  ->  init (pid 1 in the sandbox)  ->  command
  * init reaps orphans and forwards SIGTERM/SIGHUP to the command, and
@@ -171,13 +177,6 @@ struct rule {
 
 #define MAX_RULES 64
 
-static struct rule rules[MAX_RULES];
-static int rule_count = 0;
-
-/* --learn net: the host's network, every call allowed, and each distinct
- * destination, bind and lookup written to the log once. */
-static int learn_mode = 0;
-
 /* --identity none: the command is a user called "user" with uid 1000 on
  * a machine called "sand". The files of /etc that name the user or the
  * machine are covered with neutral ones, resolv.conf loses its search
@@ -195,12 +194,6 @@ static const char *resolv_path = "/etc/resolv.conf";
 /* sand's own arguments, for init to wipe. */
 static int own_argc = 0;
 static char **own_argv = NULL;
-
-/* Whether the command runs under the seccomp filter and init brokers. */
-static int filtered(void)
-{
-    return rule_count > 0 || learn_mode;
-}
 
 /* What init knows about names. Sand never looks a name up itself: the
  * command's lookups pass through a forwarder in init, which reads the
@@ -231,6 +224,7 @@ struct learned {
  * whole. */
 struct report {
     int kind;
+    int layer;
     int count;
     int src;
     int port;
@@ -239,22 +233,20 @@ struct report {
     unsigned char addr[MAX_ANSWERS][16];
 };
 
-static struct learned learned[MAX_LEARNED];
-static int learned_next = 0;
-static char announced[MAX_ANNOUNCED][MAX_NAME + 1];
-static int announced_count = 0;
-static int announced_next = 0;
 static int report_pipe[2] = {-1, -1};
 
-/* The nameservers of /etc/resolv.conf, as many as a resolver uses, and
- * for each the forwarder's two sockets, UDP and TCP, with the address
- * they are bound to (via) and their ports; -1 when there is no
- * forwarder for it. */
+/* The nameservers of /etc/resolv.conf, as many as a resolver uses. */
 #define MAX_NS 3
 
 struct nameserver {
     int family;
     unsigned char addr[16];
+};
+
+/* The forwarder's two sockets for one nameserver, UDP and TCP, with the
+ * address they are bound to (via) and their ports; -1 when there is no
+ * forwarder for it. */
+struct forward {
     int via_family;
     unsigned char via[16];
     int udp;
@@ -277,6 +269,7 @@ static int nameservers_read = 0;
 
 struct pending {
     int fd;
+    int layer;
     int ns;
     struct sockaddr_storage client;
     socklen_t client_len;
@@ -297,9 +290,92 @@ struct seen {
     int port;
 };
 
-static struct seen seen[MAX_SEEN];
-static int seen_count = 0;
-static int seen_next = 0;
+/* One set of rules and what init knows on its behalf. The first layer
+ * is this sand's own: the rules it was started with. When it is the
+ * one that filters, a sand started inside it cannot filter as well,
+ * the kernel allows one listener, so that one hands its rules to this
+ * init, which keeps them as a further layer for the processes of the
+ * inner sandbox, known by their pid namespace. A call has to pass the
+ * layer of the sandbox it comes from and every layer around it, so a
+ * sandbox inside can only narrow what the one outside allows.
+ *
+ * learn_mode is --learn net: the host's network, every call allowed by
+ * this layer, and each distinct destination, bind and lookup written
+ * to its log once. */
+#define MAX_LAYERS 8
+
+struct layer {
+    int used;
+    int parent;             /* the layer around this one, -1 for the first */
+    ino_t pidns;            /* the inner sandbox's pid namespace */
+    ino_t netns;            /* the network its rules are about */
+    int nsfd;               /* held open, so the number is not given out again */
+    int pidfd;              /* its init: when that is gone, so is the layer */
+    struct rule rules[MAX_RULES];
+    int rule_count;
+    int learn_mode;
+    struct learned learned[MAX_LEARNED];
+    int learned_next;
+    char announced[MAX_ANNOUNCED][MAX_NAME + 1];
+    int announced_count;
+    int announced_next;
+    struct seen seen[MAX_SEEN];
+    int seen_count;
+    int seen_next;
+    struct forward forward[MAX_NS];
+    int log_fd;             /* -1: stderr */
+    pid_t log_pid;          /* the sand the lines are stamped with */
+};
+
+static struct layer layers[MAX_LAYERS];
+static struct layer *const own = &layers[0];
+
+/* How many layers were handed in from sandboxes inside. */
+static int inner_layers = 0;
+
+/* Set in an inner sand's init once the sandbox around it took the
+ * rules: there is then no filter and no broker of its own. */
+static int delegated = 0;
+
+/* Whether the command runs under network rules: this sand's filter
+ * with init as the broker, or the rules handed to the sandbox around. */
+static int filtered(void)
+{
+    return own->rule_count > 0 || own->learn_mode;
+}
+
+static void clear_layer(struct layer *l)
+{
+    int i;
+
+    memset(l, 0, sizeof(*l));
+    l->parent = -1;
+    l->nsfd = -1;
+    l->pidfd = -1;
+    l->log_fd = -1;
+    for (i = 0; i < MAX_NS; i++) {
+        l->forward[i].udp = -1;
+        l->forward[i].tcp = -1;
+    }
+}
+
+/* The layers a call from layer LI has to pass, outermost first.
+ * Returns how many. */
+static int chain_of(int li, int *chain)
+{
+    int n = 0;
+    int i;
+    int j;
+    int t;
+
+    for (i = li; i >= 0 && n < MAX_LAYERS; i = layers[i].parent) chain[n++] = i;
+    for (i = 0, j = n - 1; i < j; i++, j--) {
+        t = chain[i];
+        chain[i] = chain[j];
+        chain[j] = t;
+    }
+    return n;
+}
 
 /* Set in a child of init: a worker, which may block, or a relay. */
 static int in_worker = 0;
@@ -374,31 +450,32 @@ static void fail(const char *fmt, ...)
  * when it cannot be. */
 #define DEFAULT_LOG "/tmp/sand.log"
 
-static int log_fd = -1;
-
 static void open_log(void)
 {
     const char *path = getenv("SAND_LOG");
 
     if (path == NULL || path[0] == '\0') path = DEFAULT_LOG;
-    log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (log_fd < 0) fprintf(stderr, "sand: cannot open %s: %s; those lines go to stderr\n", path, strerror(errno));
+    own->log_pid = sand_pid;
+    own->log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (own->log_fd < 0) fprintf(stderr, "sand: cannot open %s: %s; those lines go to stderr\n", path, strerror(errno));
 }
 
-static void logline(const char *fmt, ...)
+/* A line in the log of the layer it is about: an inner sandbox's
+ * blocked calls go to the log that sandbox was started with. */
+static void logline(const struct layer *l, const char *fmt, ...)
 {
     char buf[1024];
     struct tm tm;
     time_t now;
     va_list ap;
-    int fd = log_fd;
+    int fd = l->log_fd;
     int n;
 
     if (fd < 0) fd = 2;
     now = time(NULL);
     localtime_r(&now, &tm);
     n = strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
-    n += snprintf(buf + n, sizeof(buf) - n, " sand[%d]: ", sand_pid);
+    n += snprintf(buf + n, sizeof(buf) - n, " sand[%d]: ", l->log_pid);
     va_start(ap, fmt);
     n += vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
     va_end(ap);
@@ -1005,7 +1082,7 @@ static int install_filter(void)
     prog.len = sizeof(filter) / sizeof(filter[0]);
     prog.filter = filter;
     listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
-    if (listener < 0 && errno == EBUSY) fail("--allow/--block and --learn cannot be used inside a sandbox that already filters (the kernel allows one listener); the outer rules still apply");
+    if (listener < 0 && errno == EBUSY) fail("--allow/--block and --learn cannot be used here: the sandbox around this one filters, and its sand is too old to take these rules as well; the outer rules still apply");
     if (listener < 0) die("seccomp");
     return listener;
 }
@@ -1024,6 +1101,10 @@ struct request {
     struct seccomp_notif notif;
     int sock;
     int domain;
+    int layer;      /* of the sandbox the call comes from */
+    ino_t netns;    /* the network namespace the socket is in */
+    int foreign;    /* which is not init's own */
+    int pidfd;      /* the caller, for a worker that left init's /proc */
 };
 
 static int read_mem(pid_t pid, unsigned long addr, void *buf, size_t len)
@@ -1121,6 +1202,76 @@ static int request_valid(struct request *req)
     return ioctl(req->listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &req->notif.id) == 0;
 }
 
+/* init's own pid and network namespaces, by number. */
+static ino_t own_pidns = 0;
+static ino_t own_netns = 0;
+
+#ifndef NS_GET_PARENT
+#define NS_GET_PARENT _IO(0xb7, 0x2)
+#endif
+#ifndef SIOCGSKNS
+#define SIOCGSKNS 0x894C
+#endif
+
+static ino_t namespace_of(const char *path)
+{
+    struct stat st;
+
+    if (stat(path, &st) < 0) return 0;
+    return st.st_ino;
+}
+
+/* The layer of the sandbox a process is in: that of its pid namespace,
+ * or of the nearest one around it that has a layer, a namespace made
+ * inside an inner sandbox being part of it; 0 when that is init's own.
+ * A process cannot leave its pid namespace, which is what makes this a
+ * fact about it and not a claim. -1 when it cannot be told. */
+static int layer_of(pid_t pid)
+{
+    char path[64];
+    struct stat st;
+    int fd;
+    int up;
+    int depth;
+    int i;
+
+    snprintf(path, sizeof(path), "/proc/%d/ns/pid", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    for (depth = 0; fd >= 0 && depth < 64; depth++) {
+        if (fstat(fd, &st) < 0) break;
+        if (st.st_ino == own_pidns) {
+            close(fd);
+            return 0;
+        }
+        for (i = 1; i < MAX_LAYERS; i++) {
+            if (!layers[i].used || layers[i].pidns != st.st_ino) continue;
+            close(fd);
+            return i;
+        }
+        up = ioctl(fd, NS_GET_PARENT);
+        close(fd);
+        fd = up;
+    }
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+/* The network namespace a socket is in. The kernel names it only to
+ * who has rights over it: init has them over one made inside the
+ * sandbox and not over the host's, which with rules is init's own, so
+ * a refusal means that one. */
+static ino_t socket_netns(int sock)
+{
+    struct stat st;
+    int fd = ioctl(sock, SIOCGSKNS);
+    int r;
+
+    if (fd < 0) return own_netns;
+    r = fstat(fd, &st);
+    close(fd);
+    return r == 0 ? st.st_ino : own_netns;
+}
+
 static int prefix_matches(const unsigned char *a, const unsigned char *b, int bits)
 {
     int full = bits / 8;
@@ -1151,12 +1302,12 @@ static long now_seconds(void)
     return ts.tv_sec;
 }
 
-static int has_name_rules(void)
+static int has_name_rules(const struct layer *l)
 {
     int i;
 
-    for (i = 0; i < rule_count; i++) {
-        if (rules[i].name != NULL) return 1;
+    for (i = 0; i < l->rule_count; i++) {
+        if (l->rules[i].name != NULL) return 1;
     }
     return 0;
 }
@@ -1184,71 +1335,71 @@ static int name_matches(const struct rule *r, const char *name)
     return strcasecmp(name + nlen - rlen, r->name) == 0;
 }
 
-static int name_covered(const char *name)
+static int name_covered(const struct layer *l, const char *name)
 {
     int i;
 
-    for (i = 0; i < rule_count; i++) {
-        if (name_matches(&rules[i], name)) return 1;
+    for (i = 0; i < l->rule_count; i++) {
+        if (name_matches(&l->rules[i], name)) return 1;
     }
     return 0;
 }
 
-static void learn_addr(int rule, int family, const unsigned char *addr)
+static void learn_addr(struct layer *l, int rule, int family, const unsigned char *addr)
 {
     long now = now_seconds();
     int i;
 
     for (i = 0; i < MAX_LEARNED; i++) {
-        if (learned[i].expires <= now) continue;
-        if (learned[i].rule != rule || learned[i].family != family) continue;
-        if (memcmp(learned[i].addr, addr, addr_len(family)) != 0) continue;
-        learned[i].expires = now + LEARNED_LIFETIME;
+        if (l->learned[i].expires <= now) continue;
+        if (l->learned[i].rule != rule || l->learned[i].family != family) continue;
+        if (memcmp(l->learned[i].addr, addr, addr_len(family)) != 0) continue;
+        l->learned[i].expires = now + LEARNED_LIFETIME;
         return;
     }
-    learned[learned_next].rule = rule;
-    learned[learned_next].family = family;
-    memcpy(learned[learned_next].addr, addr, 16);
-    learned[learned_next].expires = now + LEARNED_LIFETIME;
-    learned_next = (learned_next + 1) % MAX_LEARNED;
+    l->learned[l->learned_next].rule = rule;
+    l->learned[l->learned_next].family = family;
+    memcpy(l->learned[l->learned_next].addr, addr, 16);
+    l->learned[l->learned_next].expires = now + LEARNED_LIFETIME;
+    l->learned_next = (l->learned_next + 1) % MAX_LEARNED;
 }
 
-static int learned_has(int rule, int family, const unsigned char *addr)
+static int learned_has(const struct layer *l, int rule, int family, const unsigned char *addr)
 {
     long now = now_seconds();
     int i;
 
     for (i = 0; i < MAX_LEARNED; i++) {
-        if (learned[i].expires <= now) continue;
-        if (learned[i].rule != rule || learned[i].family != family) continue;
-        if (memcmp(learned[i].addr, addr, addr_len(family)) == 0) return 1;
+        if (l->learned[i].expires <= now) continue;
+        if (l->learned[i].rule != rule || l->learned[i].family != family) continue;
+        if (memcmp(l->learned[i].addr, addr, addr_len(family)) == 0) return 1;
     }
     return 0;
 }
 
 /* Whether unknown destinations are blocked: any allow rule the user
  * wrote does that; the nameserver rules added for a name do not. */
-static int deny_by_default(int src)
+static int deny_by_default(const struct layer *l, int src)
 {
     int i;
 
-    for (i = 0; i < rule_count; i++) {
-        if (rules[i].src == src && rules[i].allow && !rules[i].implicit) return 1;
+    for (i = 0; i < l->rule_count; i++) {
+        if (l->rules[i].src == src && l->rules[i].allow && !l->rules[i].implicit) return 1;
     }
     return 0;
 }
 
-/* Whether NAME is new to the log: true the first time. */
-static int announce(const char *name)
+/* Whether NAME is new to the layer's log: true the first time. */
+static int announce(struct layer *l, const char *name)
 {
     int i;
 
-    for (i = 0; i < announced_count; i++) {
-        if (strcasecmp(announced[i], name) == 0) return 0;
+    for (i = 0; i < l->announced_count; i++) {
+        if (strcasecmp(l->announced[i], name) == 0) return 0;
     }
-    snprintf(announced[announced_next], MAX_NAME + 1, "%s", name);
-    announced_next = (announced_next + 1) % MAX_ANNOUNCED;
-    if (announced_count < MAX_ANNOUNCED) announced_count++;
+    snprintf(l->announced[l->announced_next], MAX_NAME + 1, "%s", name);
+    l->announced_next = (l->announced_next + 1) % MAX_ANNOUNCED;
+    if (l->announced_count < MAX_ANNOUNCED) l->announced_count++;
     return 1;
 }
 
@@ -1256,56 +1407,71 @@ static int announce(const char *name)
  * In learn mode it is logged once. Otherwise one no rule covers is
  * logged once, since under an allow rule its addresses will be blocked
  * and the name is what the user needs to see. */
-static void remember_name(const char *name)
+static void remember_name(struct layer *l, const char *name)
 {
-    if (learn_mode) {
-        if (announce(name)) logline("lookup of %s", name);
+    if (l->learn_mode) {
+        if (announce(l, name)) logline(l, "lookup of %s", name);
         return;
     }
-    if (name_covered(name)) return;
-    if (!deny_by_default(0)) return;
-    if (announce(name)) logline("lookup of %s matches no rule", name);
+    /* A layer without name rules judges addresses, whatever they are
+     * called; it hears of lookups through the forwarder of one inside. */
+    if (!has_name_rules(l) || name_covered(l, name)) return;
+    if (!deny_by_default(l, 0)) return;
+    if (announce(l, name)) logline(l, "lookup of %s matches no rule", name);
 }
 
 /* The addresses in an answer the command got, learned under every name
  * rule that covers the name it asked for. */
-static void remember_addrs(const struct report *rep)
+static void remember_addrs(struct layer *l, const struct report *rep)
 {
     int i;
     int j;
 
-    for (i = 0; i < rule_count; i++) {
-        if (!name_matches(&rules[i], rep->name)) continue;
-        for (j = 0; j < rep->count; j++) learn_addr(i, rep->family[j], rep->addr[j]);
+    for (i = 0; i < l->rule_count; i++) {
+        if (!name_matches(&l->rules[i], rep->name)) continue;
+        for (j = 0; j < rep->count; j++) learn_addr(l, i, rep->family[j], rep->addr[j]);
     }
 }
 
 /* In init, learn mode: log a destination or bind the first time. */
-static void remember_seen(int src, int family, const unsigned char *addr, int port)
+static void remember_seen(struct layer *l, int src, int family, const unsigned char *addr, int port)
 {
     char text[INET6_ADDRSTRLEN];
     int i;
 
-    for (i = 0; i < seen_count; i++) {
-        if (seen[i].src != src || seen[i].family != family || seen[i].port != port) continue;
-        if (memcmp(seen[i].addr, addr, addr_len(family)) == 0) return;
+    for (i = 0; i < l->seen_count; i++) {
+        if (l->seen[i].src != src || l->seen[i].family != family || l->seen[i].port != port) continue;
+        if (memcmp(l->seen[i].addr, addr, addr_len(family)) == 0) return;
     }
-    seen[seen_next].src = src;
-    seen[seen_next].family = family;
-    memcpy(seen[seen_next].addr, addr, 16);
-    seen[seen_next].port = port;
-    seen_next = (seen_next + 1) % MAX_SEEN;
-    if (seen_count < MAX_SEEN) seen_count++;
+    l->seen[l->seen_next].src = src;
+    l->seen[l->seen_next].family = family;
+    memcpy(l->seen[l->seen_next].addr, addr, 16);
+    l->seen[l->seen_next].port = port;
+    l->seen_next = (l->seen_next + 1) % MAX_SEEN;
+    if (l->seen_count < MAX_SEEN) l->seen_count++;
     inet_ntop(family, addr, text, sizeof(text));
-    logline("allowed %s %s port %d", src ? "bind to" : "connection to", text, port);
+    logline(l, "allowed %s %s port %d", src ? "bind to" : "connection to", text, port);
 }
 
+/* What a report says, taken in by the layer it names. The addresses of
+ * an answer are for that layer and every one around it: each has its
+ * own name rules to open with them. */
 static void apply_report(const struct report *rep)
 {
-    if (rep->kind == REPORT_NAME) remember_name(rep->name);
-    if (rep->kind == REPORT_SEEN) remember_seen(rep->src, rep->family[0], rep->addr[0], rep->port);
-    if (rep->kind == REPORT_ADDRS) remember_addrs(rep);
-    if (rep->kind == REPORT_REFUSED && announce(rep->name)) logline("refused lookup of %s (no rule names it)", rep->name);
+    struct layer *l;
+    int chain[MAX_LAYERS];
+    int n;
+    int i;
+
+    if (rep->layer < 0 || rep->layer >= MAX_LAYERS || !layers[rep->layer].used) return;
+    l = &layers[rep->layer];
+    if (rep->kind == REPORT_NAME) remember_name(l, rep->name);
+    if (rep->kind == REPORT_SEEN) remember_seen(l, rep->src, rep->family[0], rep->addr[0], rep->port);
+    if (rep->kind == REPORT_REFUSED && announce(l, rep->name)) logline(l, "refused lookup of %s (no rule names it)", rep->name);
+    if (rep->kind == REPORT_ADDRS) {
+        n = chain_of(rep->layer, chain);
+        for (i = 0; i < n; i++) remember_addrs(&layers[chain[i]], rep);
+    }
 }
 
 /* Record something seen: here in init, or sent to init from a child of
@@ -1447,8 +1613,6 @@ static void read_nameservers(void)
         } else {
             continue;
         }
-        ns->udp = -1;
-        ns->tcp = -1;
         nameserver_count++;
     }
     if (f != NULL) fclose(f);
@@ -1458,8 +1622,6 @@ static void read_nameservers(void)
     ns->family = AF_INET;
     ns->addr[0] = 127;
     ns->addr[3] = 1;
-    ns->udp = -1;
-    ns->tcp = -1;
     nameserver_count = 1;
 }
 
@@ -1519,13 +1681,18 @@ static int resolver_of(const struct sockaddr_storage *ss, socklen_t len)
     return -1;
 }
 
-/* The same, for a nameserver the forwarder stands in for. */
-static int nameserver_of(const struct sockaddr_storage *ss, socklen_t len)
+/* The layer whose forwarder carries the lookups of a call from layer
+ * LI through nameserver NS: the nearest one, from the inside out, that
+ * has one. Only a layer with name rules or in learn mode does, and the
+ * layers passed over have nothing to read in a lookup. -1 for none. */
+static int forwarder_of(int li, int ns)
 {
-    int ns = resolver_of(ss, len);
+    int i;
 
-    if (ns < 0 || nameservers[ns].udp < 0) return -1;
-    return ns;
+    for (i = li; i >= 0; i = layers[i].parent) {
+        if (layers[i].forward[ns].udp >= 0) return i;
+    }
+    return -1;
 }
 
 /* An address and port as a socket address of the given family, an IPv4
@@ -1557,48 +1724,90 @@ static socklen_t make_addr(int domain, int family, const unsigned char *addr, in
 
 /* Where the forwarder stands in for a nameserver, for a socket of the
  * given family. */
-static socklen_t forwarder_addr(int domain, int ns, int port, struct sockaddr_storage *ss)
+static socklen_t forwarder_addr(const struct forward *fw, int domain, int port, struct sockaddr_storage *ss)
 {
-    return make_addr(domain, nameservers[ns].via_family, nameservers[ns].via, port, ss);
+    return make_addr(domain, fw->via_family, fw->via, port, ss);
 }
 
 /* Walk the rules for one address: the verdict, and in *last the rule
  * that decided it or -1 for the default. A name rule matches through
  * the learned table. With WRITTEN only the rules the user wrote count. */
-static int walk_rules(int src, int family, const unsigned char *addr, int port, int *last, int written)
+static int walk_rules(const struct layer *l, int src, int family, const unsigned char *addr, int port, int *last, int written)
 {
     int allowed = 1;
     int i;
 
     *last = -1;
-    if (deny_by_default(src)) allowed = 0;
-    for (i = 0; i < rule_count; i++) {
-        if (rules[i].src != src) continue;
-        if (written && rules[i].implicit) continue;
-        if (port < rules[i].port_lo || port > rules[i].port_hi) continue;
-        if (rules[i].name != NULL) {
-            if (!learned_has(i, family, addr)) continue;
-        } else if (!rule_matches(&rules[i], family, addr, port)) {
+    if (deny_by_default(l, src)) allowed = 0;
+    for (i = 0; i < l->rule_count; i++) {
+        if (l->rules[i].src != src) continue;
+        if (written && l->rules[i].implicit) continue;
+        if (port < l->rules[i].port_lo || port > l->rules[i].port_hi) continue;
+        if (l->rules[i].name != NULL) {
+            if (!learned_has(l, i, family, addr)) continue;
+        } else if (!rule_matches(&l->rules[i], family, addr, port)) {
             continue;
         }
-        allowed = rules[i].allow;
+        allowed = l->rules[i].allow;
         *last = i;
     }
     return allowed;
 }
 
-/* Whether lookups through nameserver K are held to the names in the
- * rules. They are when the nameserver is open only because a name rule
+/* Whether a layer holds lookups through nameserver K to the names in
+ * its rules. It does when the nameserver is open only because a name rule
  * needs it: a query is a message to whoever runs the nameserver and
  * whoever it asks in turn, and under an allow rule the command sends
  * none but those the rules name. A rule the user wrote that opens the
  * nameserver's port 53, such as --allow :53, lets every lookup pass. */
-static int lookups_limited(int k)
+static int lookups_limited(const struct layer *l, int k)
 {
     int last;
 
-    if (learn_mode || !has_name_rules() || !deny_by_default(0)) return 0;
-    return !walk_rules(0, nameservers[k].family, nameservers[k].addr, 53, &last, 1);
+    if (l->learn_mode || !has_name_rules(l) || !deny_by_default(l, 0)) return 0;
+    return !walk_rules(l, 0, nameservers[k].family, nameservers[k].addr, 53, &last, 1);
+}
+
+/* Whether any layer a call from layer LI passes holds lookups so. */
+static int chain_limited(int li, int k)
+{
+    int i;
+
+    for (i = li; i >= 0; i = layers[i].parent) {
+        if (lookups_limited(&layers[i], k)) return 1;
+    }
+    return 0;
+}
+
+/* The layer that refuses a lookup of NAME from layer LI, the outermost
+ * of those that hold lookups to their rules and have none covering the
+ * name; -1 when the lookup may go out. */
+static int lookup_refused(int li, int k, const char *name)
+{
+    int chain[MAX_LAYERS];
+    int n = chain_of(li, chain);
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (lookups_limited(&layers[chain[i]], k) && !name_covered(&layers[chain[i]], name)) return chain[i];
+    }
+    return -1;
+}
+
+/* Note a name that was looked up, in every layer the lookup passed. */
+static void note(const struct report *rep);
+
+static void note_name(int li, struct report *rep)
+{
+    int chain[MAX_LAYERS];
+    int n = chain_of(li, chain);
+    int i;
+
+    rep->kind = REPORT_NAME;
+    for (i = 0; i < n; i++) {
+        rep->layer = chain[i];
+        note(rep);
+    }
 }
 
 /* Turn a query dns_read accepted into the answer "no such name", in
@@ -1618,51 +1827,93 @@ static size_t refuse_query(unsigned char *msg)
 
 /* The log line for a blocked call: the address, and what decided it,
  * which is what to change in the rules. */
-static void explain_block(int src, int family, const unsigned char *addr, int port, int last)
+static void explain_block(const struct layer *l, int src, int family, const unsigned char *addr, int port, int last)
 {
     char text[INET6_ADDRSTRLEN];
     const char *what = src ? "bind to" : "connection to";
 
     inet_ntop(family, addr, text, sizeof(text));
     if (last >= 0) {
-        logline("blocked %s %s port %d (block %s)", what, text, port, rules[last].text);
-    } else if (!src && has_name_rules()) {
-        logline("blocked %s %s port %d (no allow rule or allowed name matches)", what, text, port);
+        logline(l, "blocked %s %s port %d (block %s)", what, text, port, l->rules[last].text);
+    } else if (!src && has_name_rules(l)) {
+        logline(l, "blocked %s %s port %d (no allow rule or allowed name matches)", what, text, port);
     } else {
-        logline("blocked %s %s port %d (no allow rule matches)", what, text, port);
+        logline(l, "blocked %s %s port %d (no allow rule matches)", what, text, port);
     }
 }
 
-/* Decide for one address on an IP socket. In learn mode everything is
- * allowed and logged. Otherwise the default is allow, or deny as soon
- * as any --allow exists for that direction. Anything that is
- * not an IPv4 or IPv6 address of full length is left to the kernel,
- * which judges the very bytes copied here and rejects them (except
- * AF_UNSPEC, which disconnects). */
-static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
+/* Whether a destination is the forwarder of a layer other than the one
+ * that carries this caller's lookups. Those ports are not for reaching
+ * by hand: a sandbox would ask through the forwarder of the one around
+ * it and so step past its own rules on names. */
+static int other_forwarder(int li, int family, const unsigned char *addr, int port)
+{
+    const struct forward *fw;
+    int i;
+    int k;
+
+    if (inner_layers == 0) return 0;
+    for (i = 0; i < MAX_LAYERS; i++) {
+        if (!layers[i].used) continue;
+        for (k = 0; k < nameserver_count; k++) {
+            fw = &layers[i].forward[k];
+            if (fw->udp < 0 || forwarder_of(li, k) == i) continue;
+            if (port != fw->udp_port && port != fw->tcp_port) continue;
+            if (fw->via_family == family && memcmp(fw->via, addr, addr_len(family)) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Decide for one address on an IP socket: every layer the call passes
+ * has to allow it, the outermost asked first, and the one that blocks
+ * says so in its log. A layer's rules are about one network, the one
+ * its sandbox is on, and a socket in another is none of its business:
+ * what such a socket names is inside that namespace, which nothing in
+ * the sandbox can join to the host's. A layer in learn mode
+ * allows everything and logs it. Otherwise a layer's default is allow,
+ * or deny as soon as any --allow exists for that direction. Anything
+ * that is not an IPv4 or IPv6 address of full length is left to the
+ * kernel, which judges the very bytes copied here and rejects them
+ * (except AF_UNSPEC, which disconnects). */
+static int ip_allowed(const struct request *req, const struct sockaddr_storage *ss, socklen_t len, int src)
 {
     const unsigned char *addr;
     const unsigned char *match;
+    const struct layer *l;
+    int chain[MAX_LAYERS];
     int family;
     int port;
-    int allowed;
     int last;
+    int n;
+    int i;
     struct report rep;
 
     if (!ip_parts(ss, len, src, &family, &addr, &match, &port)) return 1;
-    if (learn_mode) {
-        memset(&rep, 0, sizeof(rep));
-        rep.kind = REPORT_SEEN;
-        rep.src = src;
-        rep.port = port;
-        rep.family[0] = family;
-        memcpy(rep.addr[0], addr, addr_len(family));
-        note(&rep);
-        return 1;
+    if (!src && !req->foreign && other_forwarder(req->layer, family, match, port)) {
+        logline(&layers[req->layer], "blocked connection to the forwarder of another sandbox");
+        return 0;
     }
-    allowed = walk_rules(src, family, match, port, &last, 0);
-    if (!allowed) explain_block(src, family, addr, port, last);
-    return allowed;
+    n = chain_of(req->layer, chain);
+    for (i = 0; i < n; i++) {
+        l = &layers[chain[i]];
+        if (l->netns != req->netns) continue;
+        if (l->learn_mode) {
+            memset(&rep, 0, sizeof(rep));
+            rep.kind = REPORT_SEEN;
+            rep.layer = chain[i];
+            rep.src = src;
+            rep.port = port;
+            rep.family[0] = family;
+            memcpy(rep.addr[0], addr, addr_len(family));
+            note(&rep);
+            continue;
+        }
+        if (walk_rules(l, src, family, match, port, &last, 0)) continue;
+        explain_block(l, src, family, addr, port, last);
+        return 0;
+    }
+    return 1;
 }
 
 /* Decide for one address on a unix socket. Paths are governed by what
@@ -1670,7 +1921,7 @@ static int ip_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
  * network namespace, where with --net host every service of the host
  * listens, so they are blocked, the empty name included. An address
  * with no path at all (autobind, or AF_UNSPEC) is left to the kernel. */
-static int unix_allowed(const struct sockaddr_storage *ss, socklen_t len, int src)
+static int unix_allowed(int li, const struct sockaddr_storage *ss, socklen_t len, int src)
 {
     const struct sockaddr_un *un = (const struct sockaddr_un *)ss;
     size_t head = offsetof(struct sockaddr_un, sun_path);
@@ -1681,14 +1932,18 @@ static int unix_allowed(const struct sockaddr_storage *ss, socklen_t len, int sr
     if (un->sun_path[0] != '\0') return 1;
     n = len - head - 1;
     if (n > (int)sizeof(un->sun_path) - 1) n = sizeof(un->sun_path) - 1;
-    logline("blocked %s abstract socket @%.*s", src ? "bind to" : "connection to", n, un->sun_path + 1);
+    logline(&layers[li], "blocked %s abstract socket @%.*s", src ? "bind to" : "connection to", n, un->sun_path + 1);
     return 0;
 }
 
+/* Abstract unix names are refused for the services of the host that
+ * listen on them; in a network namespace of its own a socket finds
+ * only the names made there. */
 static int address_allowed(const struct request *req, const struct sockaddr_storage *ss, socklen_t len, int src)
 {
-    if (req->domain == AF_UNIX) return unix_allowed(ss, len, src);
-    return ip_allowed(ss, len, src);
+    if (req->domain != AF_UNIX) return ip_allowed(req, ss, len, src);
+    if (req->foreign) return 1;
+    return unix_allowed(req->layer, ss, len, src);
 }
 
 /* The error a blocked call returns: a bind fails with EACCES, a
@@ -1714,6 +1969,14 @@ static int enter_command_fs(pid_t tid)
     int root;
     int cwd;
 
+    /* Everything read from /proc before the root changes: the /proc
+     * of an inner sandbox is of another pid namespace. */
+    snprintf(path, sizeof(path), "/proc/%d/status", tid);
+    f = fopen(path, "r");
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, "Umask: %o", &mask) == 1) break;
+    }
+    if (f != NULL) fclose(f);
     snprintf(path, sizeof(path), "/proc/%d/root", tid);
     root = open(path, O_PATH | O_DIRECTORY);
     if (root < 0) return -errno;
@@ -1723,14 +1986,6 @@ static int enter_command_fs(pid_t tid)
     if (fchdir(root) < 0 || chroot(".") < 0 || fchdir(cwd) < 0) return -errno;
     close(root);
     close(cwd);
-
-    snprintf(path, sizeof(path), "/proc/%d/status", tid);
-    f = fopen(path, "r");
-    if (f == NULL) return 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        if (sscanf(line, "Umask: %o", &mask) == 1) break;
-    }
-    fclose(f);
     umask(mask);
     return 0;
 }
@@ -1743,25 +1998,30 @@ static int enter_command_fs(pid_t tid)
  * Returns the length of the address now in *ss. */
 static socklen_t redirect_lookup(const struct request *req, struct sockaddr_storage *ss, socklen_t len)
 {
+    const struct forward *fw;
     socklen_t n = sizeof(int);
     int type;
     int protocol;
     int only = 0;
     int ns;
+    int via;
 
-    if (req->domain == AF_UNIX) return len;
-    ns = nameserver_of(ss, len);
+    if (req->domain == AF_UNIX || req->foreign) return len;
+    ns = resolver_of(ss, len);
     if (ns < 0) return len;
+    via = forwarder_of(req->layer, ns);
+    if (via < 0) return len;
+    fw = &layers[via].forward[ns];
     if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0) return len;
     n = sizeof(int);
     if (getsockopt(req->sock, SOL_SOCKET, SO_PROTOCOL, &protocol, &n) < 0) return len;
-    if (req->domain == AF_INET && nameservers[ns].via_family != AF_INET) return len;
-    if (req->domain == AF_INET6 && nameservers[ns].via_family == AF_INET) {
+    if (req->domain == AF_INET && fw->via_family != AF_INET) return len;
+    if (req->domain == AF_INET6 && fw->via_family == AF_INET) {
         n = sizeof(int);
         if (getsockopt(req->sock, IPPROTO_IPV6, IPV6_V6ONLY, &only, &n) < 0 || only) return len;
     }
-    if (type == SOCK_DGRAM && protocol == IPPROTO_UDP) return forwarder_addr(req->domain, ns, nameservers[ns].udp_port, ss);
-    if (type == SOCK_STREAM && protocol == IPPROTO_TCP) return forwarder_addr(req->domain, ns, nameservers[ns].tcp_port, ss);
+    if (type == SOCK_DGRAM && protocol == IPPROTO_UDP) return forwarder_addr(fw, req->domain, fw->udp_port, ss);
+    if (type == SOCK_STREAM && protocol == IPPROTO_TCP) return forwarder_addr(fw, req->domain, fw->tcp_port, ss);
     return len;
 }
 
@@ -1792,8 +2052,8 @@ static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *r
         len = redirect_lookup(req, &ss, len);
         /* Still the nameserver: a socket the forwarder cannot stand in
          * for, whose queries would go out unread. */
-        if (ns >= 0 && lookups_limited(ns) && resolver_of(&ss, len) == ns) {
-            logline("blocked a connection to the nameserver that cannot pass through the forwarder");
+        if (!req->foreign && ns >= 0 && chain_limited(req->layer, ns) && resolver_of(&ss, len) == ns) {
+            logline(&layers[req->layer], "blocked a connection to the nameserver that cannot pass through the forwarder");
             resp->error = -ENETUNREACH;
             return;
         }
@@ -1823,7 +2083,7 @@ static void do_listen(struct request *req, struct seccomp_notif_resp *resp)
     }
     if (ss.ss_family == AF_INET) port = ((struct sockaddr_in *)&ss)->sin_port;
     if (ss.ss_family == AF_INET6) port = ((struct sockaddr_in6 *)&ss)->sin6_port;
-    if (port == 0 && !ip_allowed(&ss, len, 1)) {
+    if (port == 0 && !ip_allowed(req, &ss, len, 1)) {
         resp->error = -EACCES;
         return;
     }
@@ -1852,7 +2112,8 @@ static int translate_control(struct request *req, struct msghdr *mh, int *taken)
         count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         for (i = 0; i < count; i++) {
             if (n == MAX_FDS) return -EINVAL;
-            taken[n] = take_fd(req->notif.pid, fds[i]);
+            if (req->pidfd >= 0) taken[n] = syscall(SYS_pidfd_getfd, req->pidfd, fds[i], 0);
+            else taken[n] = take_fd(req->notif.pid, fds[i]);
             if (taken[n] < 0) return -EBADF;
             fds[i] = taken[n];
             n++;
@@ -1864,7 +2125,7 @@ static int translate_control(struct request *req, struct msghdr *mh, int *taken)
 /* In a worker: put the command's query to the forwarder and wait for
  * the answer to come back through it, so that its addresses are in
  * init's table before the command has an answer of its own. */
-static void shadow_lookup(int ns, const unsigned char *msg, size_t len)
+static void shadow_lookup(const struct forward *fw, const unsigned char *msg, size_t len)
 {
     struct sockaddr_storage ss;
     struct pollfd pfd;
@@ -1872,9 +2133,9 @@ static void shadow_lookup(int ns, const unsigned char *msg, size_t len)
     socklen_t ss_len;
     int s;
 
-    s = socket(nameservers[ns].via_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    s = socket(fw->via_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s < 0) return;
-    ss_len = forwarder_addr(nameservers[ns].via_family, ns, nameservers[ns].udp_port, &ss);
+    ss_len = forwarder_addr(fw, fw->via_family, fw->udp_port, &ss);
     if (connect(s, (struct sockaddr *)&ss, ss_len) == 0 && send(s, msg, len, 0) >= 0) {
         pfd.fd = s;
         pfd.events = POLLIN;
@@ -1901,30 +2162,42 @@ static int watch_lookup(const struct request *req, const struct sockaddr_storage
     int response;
     int qtype;
     int limited;
+    int refuser;
+    int covered = 0;
+    int via;
     int ns;
+    int i;
 
+    if (req->foreign) return 0;
     ns = resolver_of(ss, len);
     if (ns < 0) return 0;
-    limited = lookups_limited(ns);
+    limited = chain_limited(req->layer, ns);
     if (getsockopt(req->sock, SOL_SOCKET, SO_TYPE, &type, &n) < 0 || type != SOCK_DGRAM) return limited ? -ENETUNREACH : 0;
     if (!dns_read(msg, msg_len, &rep, &response, &qtype) || response) return limited ? -ENETUNREACH : 0;
-    if (limited && !name_covered(rep.name)) {
+    refuser = lookup_refused(req->layer, ns, rep.name);
+    if (refuser >= 0) {
         rep.kind = REPORT_REFUSED;
+        rep.layer = refuser;
         note(&rep);
         return -ENETUNREACH;
     }
-    if (nameservers[ns].udp < 0) return 0;
+    via = forwarder_of(req->layer, ns);
+    if (via < 0) return 0;
     if (qtype != 1 && qtype != 28) return 0;
-    if (learn_mode || !name_covered(rep.name)) {
-        rep.kind = REPORT_NAME;
-        note(&rep);
+    /* Worth asking twice only where a name rule waits for the answer. */
+    for (i = via; i >= 0; i = layers[i].parent) {
+        if (!layers[i].learn_mode && name_covered(&layers[i], rep.name)) covered = 1;
+    }
+    if (!covered) {
+        note_name(req->layer, &rep);
         return 0;
     }
     if (!in_worker) {
         wants_worker = 1;
         return -EAGAIN;
     }
-    shadow_lookup(ns, msg, msg_len);
+    note_name(req->layer, &rep);
+    shadow_lookup(&layers[via].forward[ns], msg, msg_len);
     return 0;
 }
 
@@ -2141,6 +2414,9 @@ static void respond(struct request *req, struct seccomp_notif_resp *resp)
     if (ioctl(req->listener, SECCOMP_IOCTL_NOTIF_SEND, resp) < 0 && errno != ENOENT) die("seccomp respond");
 }
 
+static int is_layer_request(const struct request *req);
+static void take_layer(struct request *req, struct seccomp_notif_resp *resp);
+
 /* One request: in init when it cannot block, otherwise in a child of
  * init that answers it and exits. The child lives until the call
  * returns, even if the command gave up meanwhile; the end of the
@@ -2154,6 +2430,7 @@ static void handle_request(int listener)
     pid_t worker;
 
     memset(&req, 0, sizeof(req));
+    req.pidfd = -1;
     req.listener = listener;
     if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &req.notif) < 0) {
         if (errno == ENOENT || errno == EINTR) return;
@@ -2181,6 +2458,19 @@ static void handle_request(int listener)
         respond(&req, &resp);
         return;
     }
+    if (is_layer_request(&req)) {
+        take_layer(&req, &resp);
+        respond(&req, &resp);
+        return;
+    }
+    if (inner_layers > 0) req.layer = layer_of(req.notif.pid);
+    if (req.layer < 0) {
+        resp.error = -EPERM;
+        respond(&req, &resp);
+        return;
+    }
+    req.netns = socket_netns(req.sock);
+    req.foreign = req.netns != own_netns;
     if (nr == __NR_listen) {
         if (req.domain == AF_UNIX) resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
         else do_listen(&req, &resp);
@@ -2215,7 +2505,12 @@ static void handle_request(int listener)
     in_worker = 1;
     /* The signal handlers stay, but forward nothing from here. */
     forward_to = 0;
-    if (req.domain == AF_UNIX) resp.error = enter_command_fs(req.notif.pid);
+    if (req.domain == AF_UNIX) {
+        /* Taken first: inside an inner sandbox the command's /proc is
+         * of another pid namespace and does not know this pid. */
+        req.pidfd = syscall(SYS_pidfd_open, thread_group(req.notif.pid), 0);
+        resp.error = enter_command_fs(req.notif.pid);
+    }
     if (resp.error == 0) dispatch(&req, &resp);
     respond(&req, &resp);
     _exit(0);
@@ -2249,7 +2544,7 @@ static int bound_socket(int type, int family, const unsigned char *addr, int *po
 
 /* The forwarder's two sockets for one nameserver on the given address;
  * 0 unless both could be had. */
-static int stand_in(struct nameserver *ns, int family, const unsigned char *addr)
+static int stand_in(struct forward *ns, int family, const unsigned char *addr)
 {
     ns->udp = bound_socket(SOCK_DGRAM, family, addr, &ns->udp_port);
     ns->tcp = bound_socket(SOCK_STREAM, family, addr, &ns->tcp_port);
@@ -2272,7 +2567,7 @@ static int stand_in(struct nameserver *ns, int family, const unsigned char *addr
  * otherwise on 127.0.0.1. A nameserver without them is talked to
  * directly, and what is asked of it over a connected socket goes
  * unseen. */
-static void open_forwarder(void)
+static void open_forwarder(struct layer *l)
 {
     static const unsigned char loop4[16] = { 127, 0, 0, 1 };
     char text[INET6_ADDRSTRLEN];
@@ -2281,10 +2576,10 @@ static void open_forwarder(void)
 
     for (i = 0; i < nameserver_count; i++) {
         ns = &nameservers[i];
-        if (stand_in(ns, ns->family, ns->addr)) continue;
-        if (stand_in(ns, AF_INET, loop4)) continue;
+        if (stand_in(&l->forward[i], ns->family, ns->addr)) continue;
+        if (stand_in(&l->forward[i], AF_INET, loop4)) continue;
         inet_ntop(ns->family, ns->addr, text, sizeof(text));
-        logline("no forwarder for nameserver %s: lookups through it are not seen", text);
+        logline(l, "no forwarder for nameserver %s: lookups through it are not seen", text);
     }
 }
 
@@ -2303,14 +2598,15 @@ static void drop_pending(int i)
 
 static unsigned char dns_buf[65535];
 
-/* Datagrams waiting on a nameserver's UDP socket: each goes on to the
- * nameserver from a socket of its own, which the answer comes back to.
- * The name asked for is noted for the log. Where lookups are held to
- * the rules, a query for a name none covers is answered here with "no
- * such name", and what is not a query is dropped. */
-static void forward_query(int k)
+/* Datagrams waiting on the UDP socket a layer's forwarder has for a
+ * nameserver: each goes on to the nameserver from a socket of its own,
+ * which the answer comes back to. The name asked for is noted for the
+ * log. Where lookups are held to the rules, a query for a name none
+ * covers is answered here with "no such name", and what is not a query
+ * is dropped. */
+static void forward_query(int li, int k)
 {
-    struct nameserver *ns = &nameservers[k];
+    struct forward *ns = &layers[li].forward[k];
     struct sockaddr_storage up;
     struct sockaddr_storage client;
     struct report rep;
@@ -2320,6 +2616,7 @@ static void forward_query(int k)
     int response;
     int qtype;
     int query;
+    int refuser;
     int round;
     int fd;
 
@@ -2328,19 +2625,18 @@ static void forward_query(int k)
         n = recvfrom(ns->udp, dns_buf, sizeof(dns_buf), 0, (struct sockaddr *)&client, &client_len);
         if (n < 0) return;
         query = dns_read(dns_buf, n, &rep, &response, &qtype) && !response;
-        if (lookups_limited(k)) {
-            if (!query) continue;
-            if (!name_covered(rep.name)) {
-                rep.kind = REPORT_REFUSED;
-                apply_report(&rep);
-                n = refuse_query(dns_buf);
-                sendto(ns->udp, dns_buf, n, 0, (struct sockaddr *)&client, client_len);
-                continue;
-            }
-        } else if (query && (qtype == 1 || qtype == 28)) {
-            remember_name(rep.name);
+        if (!query && chain_limited(li, k)) continue;
+        refuser = query ? lookup_refused(li, k, rep.name) : -1;
+        if (refuser >= 0) {
+            rep.kind = REPORT_REFUSED;
+            rep.layer = refuser;
+            apply_report(&rep);
+            n = refuse_query(dns_buf);
+            sendto(ns->udp, dns_buf, n, 0, (struct sockaddr *)&client, client_len);
+            continue;
         }
-        fd = socket(ns->family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (query && (qtype == 1 || qtype == 28)) note_name(li, &rep);
+        fd = socket(nameservers[k].family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) continue;
         len = upstream_addr(k, &up);
         if (connect(fd, (struct sockaddr *)&up, len) < 0 || send(fd, dns_buf, n, 0) < 0) {
@@ -2349,6 +2645,7 @@ static void forward_query(int k)
         }
         if (pending_count == MAX_PENDING) drop_pending(0);
         pending[pending_count].fd = fd;
+        pending[pending_count].layer = li;
         pending[pending_count].ns = k;
         pending[pending_count].client = client;
         pending[pending_count].client_len = client_len;
@@ -2372,9 +2669,10 @@ static void forward_answer(int i)
     if (n > 0) {
         if (dns_read(dns_buf, n, &rep, &response, &qtype) && response && rep.count > 0) {
             rep.kind = REPORT_ADDRS;
+            rep.layer = pending[i].layer;
             apply_report(&rep);
         }
-        sendto(nameservers[pending[i].ns].udp, dns_buf, n, 0, (struct sockaddr *)&pending[i].client, pending[i].client_len);
+        sendto(layers[pending[i].layer].forward[pending[i].ns].udp, dns_buf, n, 0, (struct sockaddr *)&pending[i].client, pending[i].client_len);
     }
     drop_pending(i);
 }
@@ -2390,12 +2688,13 @@ static int send_all(int fd, const unsigned char *data, size_t n);
 
 /* Add bytes to one direction of a stream and note what each complete
  * message says: the name in a query from the command, the addresses in
- * an answer from the nameserver. With UPSTREAM, the command's side
- * where lookups are held to the rules, the messages are also passed on
- * from here, one by one: a query for a name a rule covers to UPSTREAM,
- * "no such name" back to CLIENT for any other, and what is not a query
- * nowhere. Returns -1 when that fails. */
-static int stream_feed(struct stream *st, const unsigned char *data, size_t n, int from_command, int client, int upstream)
+ * an answer from the nameserver. LI and K are the layer and the
+ * nameserver of the forwarder the stream came in on. With UPSTREAM,
+ * the command's side where lookups are held to the rules, the messages
+ * are also passed on from here, one by one: a query for a name the
+ * rules cover to UPSTREAM, "no such name" back to CLIENT for any
+ * other, and what is not a query nowhere. Returns -1 when that fails. */
+static int stream_feed(struct stream *st, const unsigned char *data, size_t n, int from_command, int li, int k, int client, int upstream)
 {
     struct report rep;
     size_t take;
@@ -2404,6 +2703,7 @@ static int stream_feed(struct stream *st, const unsigned char *data, size_t n, i
     int response;
     int qtype;
     int query;
+    int refuser;
 
     while (n > 0) {
         take = sizeof(st->buf) - st->len;
@@ -2418,10 +2718,13 @@ static int stream_feed(struct stream *st, const unsigned char *data, size_t n, i
             if (st->len < 2 + size) break;
             query = dns_read(st->buf + 2, size, &rep, &response, &qtype);
             if (upstream >= 0) {
-                if (query && !response && name_covered(rep.name)) {
+                refuser = query && !response ? lookup_refused(li, k, rep.name) : -1;
+                if (query && !response && refuser < 0) {
+                    if (qtype == 1 || qtype == 28) note_name(li, &rep);
                     if (send_all(upstream, st->buf, 2 + size) < 0) return -1;
                 } else if (query && !response) {
                     rep.kind = REPORT_REFUSED;
+                    rep.layer = refuser;
                     note(&rep);
                     answer = refuse_query(st->buf + 2);
                     st->buf[0] = answer >> 8;
@@ -2429,12 +2732,10 @@ static int stream_feed(struct stream *st, const unsigned char *data, size_t n, i
                     if (send_all(client, st->buf, 2 + answer) < 0) return -1;
                 }
             } else if (query) {
-                if (from_command && !response && (qtype == 1 || qtype == 28)) {
-                    rep.kind = REPORT_NAME;
-                    note(&rep);
-                }
+                if (from_command && !response && (qtype == 1 || qtype == 28)) note_name(li, &rep);
                 if (!from_command && response && rep.count > 0) {
                     rep.kind = REPORT_ADDRS;
+                    rep.layer = li;
                     note(&rep);
                 }
             }
@@ -2462,7 +2763,7 @@ static int send_all(int fd, const unsigned char *data, size_t n)
 /* In a child of init: carry one TCP connection between the command and
  * the nameserver until both sides are done or it falls silent. What an
  * answer says is reported to init before the answer is passed on. */
-static void relay_stream(int client, int k)
+static void relay_stream(int client, int li, int k)
 {
     static struct stream streams[2];
     unsigned char buf[16384];
@@ -2472,7 +2773,7 @@ static void relay_stream(int client, int k)
     ssize_t n;
     int fd[2];
     int open_sides = 2;
-    int limited = lookups_limited(k);
+    int limited = chain_limited(li, k);
     int ready;
     int i;
 
@@ -2503,10 +2804,10 @@ static void relay_stream(int client, int k)
                 continue;
             }
             if (i == 0 && limited) {
-                if (stream_feed(&streams[i], buf, n, 1, fd[0], fd[1]) < 0) return;
+                if (stream_feed(&streams[i], buf, n, 1, li, k, fd[0], fd[1]) < 0) return;
                 continue;
             }
-            stream_feed(&streams[i], buf, n, i == 0, -1, -1);
+            stream_feed(&streams[i], buf, n, i == 0, li, k, -1, -1);
             if (send_all(fd[1 - i], buf, n) < 0) return;
         }
     }
@@ -2514,12 +2815,12 @@ static void relay_stream(int client, int k)
 
 /* A TCP connection to a nameserver's stand-in: a child of init relays
  * it, since it may last and may block. */
-static void accept_lookup(int k)
+static void accept_lookup(int li, int k)
 {
     pid_t child;
     int client;
 
-    client = accept4(nameservers[k].tcp, NULL, NULL, SOCK_CLOEXEC);
+    client = accept4(layers[li].forward[k].tcp, NULL, NULL, SOCK_CLOEXEC);
     if (client < 0) return;
     child = fork();
     if (child < 0) {
@@ -2532,8 +2833,340 @@ static void accept_lookup(int k)
     }
     in_worker = 1;
     forward_to = 0;
-    relay_stream(client, k);
+    relay_stream(client, li, k);
     _exit(0);
+}
+
+/* ---- rules handed in by a sandbox inside ---- */
+
+/* An inner sand's init hands its rules over with one call that only a
+ * broker answers: a datagram to the abstract unix name below. No
+ * command can reach an abstract name under a filter, so the name is
+ * free, and the call comes to init like every send with an address:
+ * with the caller's pid from the kernel and the message read out of
+ * its memory. The answer is a number no send returns. Without a
+ * broker above, nobody has the name and the kernel refuses. */
+#define LAYER_NAME "sand"
+#define LAYER_MAGIC 0x73616e64u
+#define LAYER_TAKEN 0x73616e64
+#define RULE_TEXT 128
+
+struct wire_rule {
+    int allow;
+    int src;
+    int family;
+    int prefix;
+    int port_lo;
+    int port_hi;
+    int wildcard;
+    unsigned char addr[16];
+    char name[MAX_NAME + 1];
+    char text[RULE_TEXT];
+};
+
+struct wire_layer {
+    unsigned int magic;
+    unsigned int size;      /* of a wire_rule: another build of sand differs */
+    int learn;
+    int log_fd;             /* the sender's descriptor for its log */
+    int log_pid;
+    int count;
+    struct wire_rule rules[MAX_RULES];
+};
+
+static socklen_t layer_address(struct sockaddr_un *un)
+{
+    memset(un, 0, sizeof(*un));
+    un->sun_family = AF_UNIX;
+    memcpy(un->sun_path + 1, LAYER_NAME, strlen(LAYER_NAME));
+    return offsetof(struct sockaddr_un, sun_path) + 1 + strlen(LAYER_NAME);
+}
+
+/* In an inner sand's init: offer the rules to the sandbox around this
+ * one. Returns 1 when its broker took them, 0 when there is none. */
+static int hand_over_rules(void)
+{
+    static struct wire_layer w;
+    struct sockaddr_un un;
+    socklen_t len = layer_address(&un);
+    const struct rule *r;
+    struct wire_rule *o;
+    long sent;
+    int saved;
+    int s;
+    int i;
+
+    memset(&w, 0, sizeof(w));
+    w.magic = LAYER_MAGIC;
+    w.size = sizeof(struct wire_rule);
+    w.learn = own->learn_mode;
+    w.log_fd = own->log_fd >= 0 ? own->log_fd : 2;
+    w.log_pid = sand_pid;
+    /* The nameserver rules stay behind: the broker adds its own, for
+     * the nameservers its forwarder stands in for. */
+    for (i = 0; i < own->rule_count; i++) {
+        r = &own->rules[i];
+        if (r->implicit) continue;
+        o = &w.rules[w.count++];
+        o->allow = r->allow;
+        o->src = r->src;
+        o->family = r->family;
+        o->prefix = r->prefix;
+        o->port_lo = r->port_lo;
+        o->port_hi = r->port_hi;
+        o->wildcard = r->wildcard;
+        memcpy(o->addr, r->addr, 16);
+        if (r->name != NULL) snprintf(o->name, sizeof(o->name), "%s", r->name);
+        snprintf(o->text, sizeof(o->text), "%s", r->text);
+    }
+    s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return 0;
+    sent = sendto(s, &w, offsetof(struct wire_layer, rules) + w.count * sizeof(w.rules[0]), 0, (struct sockaddr *)&un, len);
+    saved = errno;
+    close(s);
+    if (sent == LAYER_TAKEN) return 1;
+    /* Refused by the kernel, or by a sand from before layers, whose
+     * filter then says so; or delivered to some socket of that name. */
+    if (sent >= 0 || saved == ECONNREFUSED) return 0;
+    if (saved == EXDEV) fail("rules by name and --learn net work through the sandbox around this one, on its network; this sandbox has been given another");
+    errno = saved;
+    die("the sandbox around this one did not take the rules");
+    return 0;
+}
+
+static int is_layer_request(const struct request *req)
+{
+    struct sockaddr_un want;
+    struct sockaddr_un un;
+    socklen_t len = layer_address(&want);
+
+    if (req->notif.data.nr != __NR_sendto || req->domain != AF_UNIX) return 0;
+    if (req->notif.data.args[5] != len) return 0;
+    memset(&un, 0, sizeof(un));
+    if (read_mem(req->notif.pid, req->notif.data.args[4], &un, len) < 0) return 0;
+    return memcmp(&un, &want, len) == 0;
+}
+
+/* Whether a process is the init of its pid namespace, and not a thread
+ * of it: the last number on the NSpid line of its status is its pid in
+ * the innermost namespace. */
+static int is_namespace_init(pid_t pid)
+{
+    char path[64];
+    char line[256];
+    char *last;
+    FILE *f;
+    int inner = -1;
+    int tgid = -1;
+
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    f = fopen(path, "r");
+    if (f == NULL) return 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        sscanf(line, "Tgid: %d", &tgid);
+        if (strncmp(line, "NSpid:", 6) != 0) continue;
+        last = line + strlen(line);
+        while (last > line + 6 && strchr(" \t\n", last[-1]) != NULL) *--last = '\0';
+        while (last > line + 6 && last[-1] >= '0' && last[-1] <= '9') last--;
+        inner = atoi(last);
+    }
+    fclose(f);
+    return inner == 1 && tgid == pid;
+}
+
+/* A rule as it came from an inner sandbox, checked field by field:
+ * the sender is the program being confined. 0, or -1 for one that
+ * sand's own parser would not have produced. */
+static int unwire_rule(const struct wire_rule *w, struct rule *r)
+{
+    size_t label = 0;
+    size_t i;
+    char c;
+
+    memset(r, 0, sizeof(*r));
+    if ((w->allow | 1) != 1 || (w->src | 1) != 1 || (w->wildcard | 1) != 1) return -1;
+    if (w->port_lo < 0 || w->port_hi > 65535 || w->port_lo > w->port_hi) return -1;
+    if (w->family == 0 && w->prefix != 0) return -1;
+    if (w->family != 0 && w->family != AF_INET && w->family != AF_INET6) return -1;
+    if (w->prefix < 0 || w->prefix > (w->family == AF_INET ? 32 : 128)) return -1;
+    if (memchr(w->name, '\0', sizeof(w->name)) == NULL) return -1;
+    if (memchr(w->text, '\0', sizeof(w->text)) == NULL) return -1;
+    if (w->name[0] == '\0' && w->wildcard) return -1;
+    if (w->name[0] != '\0' && (w->src || w->family != 0)) return -1;
+    for (i = 0; w->name[i] != '\0'; i++) {
+        c = w->name[i];
+        if (c == '.') {
+            if (label == 0) return -1;
+            label = 0;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return -1;
+        label++;
+    }
+    if (w->name[0] != '\0' && label == 0) return -1;
+
+    r->allow = w->allow;
+    r->src = w->src;
+    r->family = w->family;
+    r->prefix = w->prefix;
+    r->port_lo = w->port_lo;
+    r->port_hi = w->port_hi;
+    r->wildcard = w->wildcard;
+    memcpy(r->addr, w->addr, 16);
+    if (w->name[0] != '\0') {
+        r->name = strdup(w->name);
+        if (r->name == NULL) return -1;
+    }
+    /* The text is only ever printed, in the log. */
+    r->text = strdup(w->text);
+    if (r->text == NULL) {
+        free(r->name);
+        return -1;
+    }
+    for (i = 0; r->text[i] != '\0'; i++) {
+        if (r->text[i] < 0x20 || r->text[i] > 0x7e) r->text[i] = '?';
+    }
+    return 0;
+}
+
+static void drop_pending(int i);
+static void open_forwarder(struct layer *l);
+static int nameserver_rules(struct layer *l);
+static int append_rule(struct layer *l, const struct rule *r);
+
+static void free_layer(struct layer *l)
+{
+    int li = l - layers;
+    int i;
+
+    for (i = pending_count - 1; i >= 0; i--) {
+        if (pending[i].layer == li) drop_pending(i);
+    }
+    for (i = 0; i < l->rule_count; i++) {
+        free(l->rules[i].name);
+        free(l->rules[i].text);
+    }
+    for (i = 0; i < MAX_NS; i++) {
+        if (l->forward[i].udp >= 0) close(l->forward[i].udp);
+        if (l->forward[i].tcp >= 0) close(l->forward[i].tcp);
+    }
+    if (l->log_fd >= 0) close(l->log_fd);
+    if (l->pidfd >= 0) close(l->pidfd);
+    if (l->nsfd >= 0) close(l->nsfd);
+    clear_layer(l);
+}
+
+/* A layer lasts as long as the init that handed it in: when that
+ * exits, its pid namespace and everything in it goes with it. */
+static void drop_dead_layers(void)
+{
+    struct pollfd pfd;
+    int i;
+
+    for (i = 1; i < MAX_LAYERS; i++) {
+        if (!layers[i].used) continue;
+        pfd.fd = layers[i].pidfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) <= 0) continue;
+        free_layer(&layers[i]);
+        inner_layers--;
+    }
+}
+
+/* The rules in a layer request, made the layer of the caller's pid
+ * namespace. Only the init of a namespace may hand in its layer, once:
+ * that ties the rules to the sandbox that asked for them and to its
+ * lifetime. Rules only ever narrow, so there is nothing to gain by
+ * handing them in, and what is malformed is turned away with an error
+ * for the caller; nothing here may end init. */
+static void take_layer(struct request *req, struct seccomp_notif_resp *resp)
+{
+    static struct wire_layer w;
+    size_t head = offsetof(struct wire_layer, rules);
+    size_t size = req->notif.data.args[2];
+    pid_t pid = req->notif.pid;
+    struct layer *l = NULL;
+    struct rule r;
+    struct stat st;
+    char path[64];
+    int nsfd = -1;
+    int parent;
+    int error = -EPROTO;
+    int i;
+
+    if (size < head || size > sizeof(w)) goto refuse;
+    error = -EFAULT;
+    if (read_mem(pid, req->notif.data.args[1], &w, size) < 0) goto refuse;
+    error = -EPROTO;
+    if (w.magic != LAYER_MAGIC || w.size != sizeof(struct wire_rule)) goto refuse;
+    if (w.count < 0 || w.count > MAX_RULES || size != head + w.count * sizeof(w.rules[0])) goto refuse;
+    error = -EINVAL;
+    if ((w.learn != 0) == (w.count != 0)) goto refuse;
+    error = -ESRCH;
+    if (!request_valid(req)) goto refuse;
+
+    error = -EPERM;
+    if (!is_namespace_init(pid)) goto refuse;
+    snprintf(path, sizeof(path), "/proc/%d/ns/pid", pid);
+    nsfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (nsfd < 0 || fstat(nsfd, &st) < 0 || st.st_ino == own_pidns) goto refuse;
+    drop_dead_layers();
+    error = -EEXIST;
+    for (i = 1; i < MAX_LAYERS; i++) {
+        if (layers[i].used && layers[i].pidns == st.st_ino) goto refuse;
+    }
+    error = -EPERM;
+    parent = layer_of(pid);
+    if (parent < 0) goto refuse;
+    error = -ENOSPC;
+    for (i = 1; i < MAX_LAYERS && layers[i].used; i++) continue;
+    if (i == MAX_LAYERS) goto refuse;
+
+    l = &layers[i];
+    clear_layer(l);
+    for (i = 0; i < w.count; i++) {
+        error = -EINVAL;
+        if (unwire_rule(&w.rules[i], &r) < 0) goto refuse;
+        error = -E2BIG;
+        if (r.name != NULL && !has_name_rules(l) && nameserver_rules(l) < 0) {
+            free(r.name);
+            free(r.text);
+            goto refuse;
+        }
+        if (append_rule(l, &r) < 0) {
+            free(r.name);
+            free(r.text);
+            goto refuse;
+        }
+    }
+    /* The forwarder is on init's network, where a sandbox with a
+     * network of its own cannot reach it, nor it that one's nameserver. */
+    snprintf(path, sizeof(path), "/proc/%d/ns/net", pid);
+    l->netns = namespace_of(path);
+    error = -EPERM;
+    if (l->netns == 0) goto refuse;
+    error = -EXDEV;
+    if (l->netns != own_netns && (has_name_rules(l) || w.learn != 0)) goto refuse;
+    error = -ESRCH;
+    l->pidfd = syscall(SYS_pidfd_open, pid, 0);
+    if (l->pidfd < 0) goto refuse;
+    l->learn_mode = w.learn != 0;
+    l->log_fd = take_fd(pid, w.log_fd);
+    l->log_pid = w.log_pid;
+    l->parent = parent;
+    l->pidns = st.st_ino;
+    l->nsfd = nsfd;
+    l->used = 1;
+    inner_layers++;
+    if (has_name_rules(l) || l->learn_mode) open_forwarder(l);
+    resp->val = LAYER_TAKEN;
+    return;
+
+refuse:
+    if (l != NULL) free_layer(l);
+    else if (nsfd >= 0) close(nsfd);
+    resp->error = error;
 }
 
 /* Reap until the command exits, serving broker requests meanwhile when
@@ -2541,11 +3174,13 @@ static void accept_lookup(int k)
  * The reaping also collects the request workers. */
 static int supervise(int listener, pid_t child)
 {
-    struct pollfd fds[3 + 2 * MAX_NS + MAX_PENDING];
+    struct pollfd fds[3 + 2 * MAX_NS * MAX_LAYERS + MAX_PENDING];
     struct signalfd_siginfo info;
     long now;
     int count;
+    int first;
     int waiting;
+    int li;
     int i;
     sigset_t chld;
     int status;
@@ -2564,13 +3199,18 @@ static int supervise(int listener, pid_t child)
     fds[2].events = POLLIN;
 
     for (;;) {
-        /* After the three fixed ones: two sockets per nameserver, then
-         * one per query whose answer is due. */
+        /* After the three fixed ones: two sockets per nameserver for
+         * each layer, a layer not in use having none, then one per
+         * query whose answer is due. */
+        if (inner_layers > 0) drop_dead_layers();
         count = 3;
-        for (i = 0; i < nameserver_count; i++) {
-            fds[count++].fd = nameservers[i].udp;
-            fds[count++].fd = nameservers[i].tcp;
+        for (li = 0; li < MAX_LAYERS; li++) {
+            for (i = 0; i < MAX_NS; i++) {
+                fds[count++].fd = layers[li].used ? layers[li].forward[i].udp : -1;
+                fds[count++].fd = layers[li].used ? layers[li].forward[i].tcp : -1;
+            }
         }
+        first = count;
         waiting = pending_count;
         for (i = 0; i < waiting; i++) fds[count++].fd = pending[i].fd;
         for (i = 0; i < count; i++) {
@@ -2589,12 +3229,14 @@ static int supervise(int listener, pid_t child)
          * leaves the list. Then queries nobody answered. */
         now = now_seconds();
         for (i = waiting - 1; i >= 0; i--) {
-            if (fds[3 + 2 * nameserver_count + i].revents != 0) forward_answer(i);
+            if (fds[first + i].revents != 0) forward_answer(i);
             else if (pending[i].expires <= now) drop_pending(i);
         }
-        for (i = 0; i < nameserver_count; i++) {
-            if (fds[3 + 2 * i].revents & POLLIN) forward_query(i);
-            if (fds[3 + 2 * i + 1].revents & POLLIN) accept_lookup(i);
+        for (li = 0; li < MAX_LAYERS; li++) {
+            for (i = 0; i < MAX_NS; i++) {
+                if (fds[3 + 2 * (li * MAX_NS + i)].revents & POLLIN) forward_query(li, i);
+                if (fds[3 + 2 * (li * MAX_NS + i) + 1].revents & POLLIN) accept_lookup(li, i);
+            }
         }
         if (fds[0].revents & POLLIN) handle_request(listener);
         if (fds[1].revents & POLLIN) {
@@ -2809,7 +3451,7 @@ static void run_command(void)
     if (prctl(PR_SET_DUMPABLE, 1) < 0) die("prctl");
     own_user_namespace(0, 0);
 
-    if (filtered()) {
+    if (filtered() && !delegated) {
         /* Tell init the listener's fd number, wait until it has taken a
          * copy, then drop ours so the command never holds it. */
         listener = install_filter();
@@ -2895,13 +3537,20 @@ static int run_init(const char *cwd)
         }
     }
 
-    if (filtered()) {
+    /* Inside a sandbox that filters, the rules go to its broker and
+     * the command runs under that filter; otherwise the filter and the
+     * broker are this sand's own. The pipe is for the children of init
+     * to report on, for these rules and for any handed in later. */
+    if (filtered()) delegated = hand_over_rules();
+    if (filtered() && !delegated) {
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, notify_socket) < 0) die("socketpair");
-    }
-    if (has_name_rules() || learn_mode) {
         if (pipe2(report_pipe, O_CLOEXEC) < 0) die("pipe");
         if (fcntl(report_pipe[0], F_SETFL, O_NONBLOCK) < 0) die("fcntl");
-        open_forwarder();
+        own_pidns = namespace_of("/proc/self/ns/pid");
+        own_netns = namespace_of("/proc/self/ns/net");
+        if (own_pidns == 0 || own_netns == 0) die("read /proc/self/ns");
+        own->netns = own_netns;
+        if (has_name_rules(own) || own->learn_mode) open_forwarder(own);
     }
 
     child = fork();
@@ -2911,7 +3560,7 @@ static int run_init(const char *cwd)
     forward_to = child;
     install_signal_handlers();
 
-    if (filtered()) {
+    if (filtered() && !delegated) {
         close(notify_socket[1]);
         if (read(notify_socket[0], &number, sizeof(number)) == sizeof(number)) {
             pidfd = syscall(SYS_pidfd_open, child, 0);
@@ -3120,17 +3769,20 @@ static int looks_like_name(const char *text)
     return strspn(text, "0123456789./") != strlen(text);
 }
 
-static void append_rule(const struct rule *r)
+/* -1 when the layer is full. */
+static int append_rule(struct layer *l, const struct rule *r)
 {
-    if (rule_count == MAX_RULES) fail("too many rules (max %d)", MAX_RULES);
-    rules[rule_count] = *r;
-    rule_count++;
+    if (l->rule_count == MAX_RULES) return -1;
+    l->rules[l->rule_count] = *r;
+    l->rule_count++;
+    return 0;
 }
 
 /* A name rule can only work if the command can look names up, so the
  * first one lets port 53 through to the nameservers in /etc/resolv.conf
- * (the same file the sandbox sees), and nowhere else. */
-static void allow_nameservers(void)
+ * (the same file the sandbox sees), and nowhere else. -1 when the
+ * layer has no room for them. */
+static int nameserver_rules(struct layer *l)
 {
     char text[INET6_ADDRSTRLEN];
     struct rule r;
@@ -3147,9 +3799,13 @@ static void allow_nameservers(void)
         r.port_lo = 53;
         r.port_hi = 53;
         inet_ntop(r.family, r.addr, text, sizeof(text));
-        if (asprintf(&r.text, "nameserver %s", text) < 0) die("asprintf");
-        append_rule(&r);
+        if (asprintf(&r.text, "nameserver %s", text) < 0) return -1;
+        if (append_rule(l, &r) < 0) {
+            free(r.text);
+            return -1;
+        }
     }
+    return 0;
 }
 
 /* RULE = [src:][ADDR[/PREFIX] | NAME][:PORT[-PORT]] | all
@@ -3204,13 +3860,13 @@ static void add_rule(const char *arg, int allow)
     if (addr != NULL && *addr != '\0' && maybe_name && looks_like_name(addr)) {
         if (r.src) fail("bad rule: %s (src: rules take addresses, not names)", arg);
         parse_name(addr, &r);
-        if (!has_name_rules()) allow_nameservers();
+        if (!has_name_rules(own) && nameserver_rules(own) < 0) fail("too many rules (max %d)", MAX_RULES);
     } else if (addr != NULL && *addr != '\0') {
         parse_address(addr, &r);
     }
     if (ports != NULL && *ports != '\0') parse_ports(ports, &r);
     if ((addr == NULL || *addr == '\0') && (ports == NULL || *ports == '\0')) fail("bad rule: %s", arg);
-    append_rule(&r);
+    if (append_rule(own, &r) < 0) fail("too many rules (max %d)", MAX_RULES);
 }
 
 /* --env NAME passes the host's value through, --env NAME=VALUE sets one. */
@@ -3238,8 +3894,8 @@ static void set_net(const char *arg)
 {
     if (strcmp(arg, "none") == 0) {
         host_network = 0;
-        learn_mode = 0;
-        rule_count = 0;
+        own->learn_mode = 0;
+        own->rule_count = 0;
         return;
     }
     if (strcmp(arg, "host") == 0) {
@@ -3255,8 +3911,8 @@ static void set_learn(const char *arg)
 {
     if (strcmp(arg, "net") != 0) fail("--learn: expected net, got %s", arg);
     host_network = 1;
-    learn_mode = 1;
-    rule_count = 0;
+    own->learn_mode = 1;
+    own->rule_count = 0;
 }
 
 /* --identity none|host: see the note at `anonymous`. */
@@ -3449,6 +4105,9 @@ int main(int argc, char **argv)
     add_path(cwd, 1, 0);
     add_resolv_conf();
     sand_pid = getpid();
+    clear_layer(own);
+    own->used = 1;
+    own->log_pid = sand_pid;
     own_argc = argc;
     own_argv = argv;
 
@@ -3476,11 +4135,13 @@ int main(int argc, char **argv)
         i++;
     }
 
-    if (rule_count > 0 && !host_network) fail("--allow and --block need --net host");
-    if (rule_count > 0 && learn_mode) fail("--allow and --block do not apply with --learn, which allows everything and logs it");
+    if (own->rule_count > 0 && !host_network) fail("--allow and --block need --net host");
+    if (own->rule_count > 0 && own->learn_mode) fail("--allow and --block do not apply with --learn, which allows everything and logs it");
     if (filtered()) open_log();
     if (anonymous) copy_command();
-    if (has_name_rules() || learn_mode) read_nameservers();
+    /* Read before the namespaces are entered, also for the rules a
+     * sandbox inside may hand in. */
+    if (filtered()) read_nameservers();
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("no_new_privs");
     find_host_command(cwd);

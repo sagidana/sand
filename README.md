@@ -402,10 +402,16 @@ Side effects of the broker performing the call: a unix peer that reads
 received over a unix socket from a host service passed in with `--rw`
 is a connection the rules never saw.
 
-The kernel allows one such filter per process chain, so a filtered
-sandbox (rules or learn mode) cannot run inside another filtered sandbox. The inner one
-refuses with a message; an unfiltered inner sandbox still runs under
-the outer rules.
+The kernel allows one such filter per process chain. A `sand` with
+rules that is started inside a sandbox with rules therefore installs
+none: it hands its rules to the broker above, as described under
+Nesting.
+
+A socket in a network namespace of its own is not judged. A sandbox
+inside with `--net none`, or any program that unshares its network,
+has a loopback nothing else is on, and what it connects and binds
+there, abstract unix names included, is its own affair; the rules
+are about the network they were written for.
 
 ## How it works
 
@@ -449,6 +455,50 @@ inside (it is if it is installed under `/usr`, or pass `--ro` for it).
 Each level can only restrict further: `--net host` inside a `--net
 none` sandbox is that empty network. The inner `sand` only sees
 profiles if `~/.config/sand` is passed in with `--ro`.
+
+Network rules nest the same way. Each sandbox has its own, and a call
+has to pass the rules of the sandbox it comes from and of every one
+around it:
+
+    sand --net host --allow llm.example.com:443 --allow 10.20.0.0/16 -p agent \
+        agent --run-tools-with 'sand --net host --allow 10.20.0.0/16 --'
+
+The agent reaches its model and the `10.20` network; what it starts
+through the inner `sand` reaches the `10.20` network and nothing else.
+The outer rules have to allow everything the inner ones are to use,
+since an inner rule opens nothing the outer ones close. `--learn net`
+inside rules logs what passes them. An unfiltered sandbox inside runs
+under the rules around it, as before.
+
+Each sandbox keeps its own books: names are learned per sandbox, from
+the lookups that passed its rules, so a name the outer sandbox has
+looked up is not thereby open to the inner one; a lookup goes out only
+if every sandbox around it lets that name be asked; and each writes to
+its own log, the file its `sand` was started with. To follow an inner
+sandbox, give it a log it can write: `--rw` on a directory and
+`--env SAND_LOG=...` in the outer one.
+
+How it works: there is still one broker, the init of the outermost
+sandbox with rules, since the kernel gives one listener per process
+chain and the filter is inherited by everything below. The init of an
+inner sandbox hands it the rules in a single call, a datagram to the
+abstract unix name `@sand`. No command under a filter can reach an
+abstract name, so the call can only land with the broker, which reads
+the rules out of the caller's memory like any address and learns the
+caller from the kernel. It ties them to the caller's pid namespace,
+which a process cannot leave, and drops them when that init exits.
+Only the init of a pid namespace may hand rules in, once; they are
+checked field by field, and there is room for seven sandboxes with
+rules below the outermost at a time. A process that makes this call
+itself gains nothing: rules only narrow, and only for itself and what
+it starts.
+
+Limits: an inner sandbox that has been given a network namespace of
+its own (started under `unshare -n`, say, and then `--net host`) can
+have address rules, which apply to that network, but not rules by name
+or `--learn net`, because the forwarder lives on the outer network; it
+is told so and stops. An outer `sand` from before nesting cannot take
+rules, and an inner one with rules stops with a message there too.
 
 ## Tests
 

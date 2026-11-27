@@ -65,8 +65,10 @@
 
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <libgen.h>
 #include <limits.h>
 #include <poll.h>
@@ -137,10 +139,15 @@ struct bind {
     int fd;
 };
 
-/* Empty file bound over files to hide them. It lives on the /dev tmpfs:
- * the root tmpfs cannot be remounted read-only while it holds an
- * unlinked inode that is still in use. */
-#define EMPTY_FILE STAGE "/dev/.empty"
+/* Files that stand in for others, an empty one to hide a file and one
+ * per file of --identity none, live on a tmpfs of their own that is
+ * mounted under the staging root and so has no path in the sandbox.
+ * They are reached through this descriptor while the root is built.
+ * They keep their names there: a file that was unlinked cannot be bound
+ * again, which a sand started inside this one does to what it shows. */
+static int spare_fd = -1;
+static int spare_count = 0;
+static char empty_file[64];
 
 #define MAX_BINDS 64
 
@@ -178,10 +185,11 @@ struct rule {
 #define MAX_RULES 64
 
 /* --identity none: the command is a user called "user" with uid 1000 on
- * a machine called "sand". The files of /etc that name the user or the
- * machine are covered with neutral ones, resolv.conf loses its search
- * domains, and init's command line is wiped. Paths are left alone: a
- * home directory that is shown keeps its name. */
+ * a machine called "sand", in UTC. /etc holds a short list of the host's
+ * files (see etc_shown) next to neutral ones for the user and the
+ * machine, resolv.conf loses its search domains, and init's command
+ * line is wiped. Paths are left alone: a home directory that is shown
+ * keeps its name. */
 static int anonymous = 0;
 
 #define ANON_ID 1000
@@ -592,7 +600,7 @@ static void hide_path(const char *path)
         if (mount("tmpfs", dst, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "mode=755") < 0) die("hide %s", path);
         return;
     }
-    bind_path(EMPTY_FILE, dst, 1);
+    bind_path(empty_file, dst, 1);
 }
 
 static void add_bind(const struct bind *b)
@@ -642,26 +650,23 @@ static void add_bind(const struct bind *b)
     if (symlink(b->dst, dst) < 0 && errno != EEXIST) die("symlink %s", b->link);
 }
 
-/* Files that stand in for others live on the /dev tmpfs, like
- * EMPTY_FILE, and lose their name once bound. */
-#define COVER_FILE STAGE "/dev/.cover"
-
 /* Put TEXT in place of a file that is visible in the staged root. A
  * path that is missing there, or is a link, is left as it is. */
 static void cover_file(const char *path, const char *text)
 {
     char dst[STAGED_MAX];
+    char cover[64];
     struct stat st;
     int fd;
 
     snprintf(dst, sizeof(dst), STAGE "%s", path);
     if (lstat(dst, &st) < 0 || !S_ISREG(st.st_mode)) return;
-    fd = open(COVER_FILE, O_WRONLY | O_CREAT | O_EXCL, 0444);
-    if (fd < 0) die("create %s", COVER_FILE);
-    if (write(fd, text, strlen(text)) < 0) die("write %s", COVER_FILE);
+    snprintf(cover, sizeof(cover), "/proc/self/fd/%d/%d", spare_fd, spare_count++);
+    fd = open(cover, O_WRONLY | O_CREAT | O_EXCL, 0444);
+    if (fd < 0) die("create a file for %s", path);
+    if (write(fd, text, strlen(text)) < 0) die("write the file for %s", path);
     close(fd);
-    bind_path(COVER_FILE, dst, 1);
-    if (unlink(COVER_FILE) < 0) die("unlink %s", COVER_FILE);
+    bind_path(cover, dst, 1);
 }
 
 /* The host's resolv.conf reduced to its nameserver and options lines. A
@@ -687,8 +692,128 @@ static void neutral_resolv_conf(char *out, size_t size)
     fclose(file);
 }
 
+/* --identity none: what of the host's /etc the command sees, as shell
+ * patterns on the names directly under /etc. The rest of /etc is absent:
+ * it is where a machine keeps its names (ssh host keys, the backups of
+ * passwd, wsl.conf, saved networks, a company's mirror, proxy or realm),
+ * and a list of files to cover is never complete. These are the files a
+ * program needs to run at all (the loader, certificates, the shells'
+ * startup files, the tables of services and types) and the settings
+ * that packages put there for their language. --ro /etc/NAME adds one
+ * more, --ro /etc the whole directory. */
+static const char *etc_shown[] = {
+    "R", "alternatives", "bash.bashrc", "bash_completion", "bash_completion.d",
+    "bashrc", "bindresvport.blacklist", "ca-certificates", "ca-certificates.conf",
+    "crypto-policies", "debian_version", "dotnet", "ethertypes", "fonts",
+    "gai.conf", "gnutls", "host.conf", "inputrc", "java*", "ld.so.cache",
+    "ld.so.conf", "ld.so.conf.d", "locale.alias", "login.defs", "magic",
+    "magic.mime", "mailcap", "mailcap.order", "man_db.conf", "manpath.config",
+    "mime.types", "mtab", "nanorc", "netconfig", "perl", "php", "pki",
+    "profile", "protocols", "python*", "*-release", "rpc", "services", "sgml",
+    "shells", "ssl", "terminfo", "vim", "vimrc", "virc", "xml", "zlogin",
+    "zprofile", "zsh", "zshenv", "zshrc",
+    NULL,
+};
+
+/* The files hide_identity fills in. They are made empty here so that
+ * they exist whatever the host has. */
+static const char *etc_made[] = {
+    "passwd",
+    "group",
+    "hostname",
+    "hosts",
+    "machine-id",
+    NULL,
+};
+
+/* A new read-only file of the staged root, holding TEXT. */
+static void make_file(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0444);
+
+    if (fd < 0) die("create %s", path);
+    if (write(fd, text, strlen(text)) < 0) die("write %s", path);
+    close(fd);
+}
+
+static int etc_is_shown(const char *name)
+{
+    const char **pattern;
+
+    for (pattern = etc_shown; *pattern != NULL; pattern++) {
+        if (fnmatch(*pattern, name, 0) == 0) return 1;
+    }
+    return 0;
+}
+
+/* --identity none: /etc as a directory of the staged root, holding the
+ * entries of etc_shown from the host and the files sand writes. It is
+ * read-only with the rest of the root once that is in place. */
+static void add_neutral_etc(void)
+{
+    char src[PATH_MAX];
+    char dst[STAGED_MAX];
+    char target[PATH_MAX];
+    const char **name;
+    struct dirent *entry;
+    struct stat st;
+    ssize_t n;
+    DIR *dir;
+
+    make_dirs(STAGE "/etc");
+
+    dir = opendir("/etc");
+    if (dir == NULL) die("open /etc");
+    while ((entry = readdir(dir)) != NULL) {
+        if (!etc_is_shown(entry->d_name)) continue;
+        if (snprintf(src, sizeof(src), "/etc/%s", entry->d_name) >= (int)sizeof(src)) continue;
+        snprintf(dst, sizeof(dst), STAGE "%s", src);
+        if (lstat(src, &st) < 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            n = readlink(src, target, sizeof(target) - 1);
+            if (n < 0) die("readlink %s", src);
+            target[n] = '\0';
+            if (symlink(target, dst) < 0) die("symlink %s", dst);
+        } else if (S_ISDIR(st.st_mode)) {
+            make_dirs(dst);
+            bind_path(src, dst, 1);
+        } else if (S_ISREG(st.st_mode)) {
+            make_file(dst, "");
+            bind_path(src, dst, 1);
+        }
+    }
+    closedir(dir);
+
+    for (name = etc_made; *name != NULL; name++) {
+        snprintf(dst, sizeof(dst), STAGE "/etc/%s", *name);
+        make_file(dst, "");
+    }
+
+    /* resolv.conf as the host has it, a file or a link to one bound by
+     * add_resolv_conf; hide_identity covers whichever holds the text. */
+    n = readlink("/etc/resolv.conf", target, sizeof(target) - 1);
+    if (n >= 0) {
+        target[n] = '\0';
+        if (symlink(target, STAGE "/etc/resolv.conf") < 0) die("symlink /etc/resolv.conf");
+    } else if (access("/etc/resolv.conf", F_OK) == 0) {
+        make_file(STAGE "/etc/resolv.conf", "");
+    }
+
+    /* Names come from the files here and from DNS. The host's line may
+     * list services (sss, ldap, winbind) that say how it is managed and
+     * whose sockets are not in the sandbox anyway. */
+    make_file(STAGE "/etc/nsswitch.conf",
+               "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n"
+               "networks: files\nprotocols: files\nservices: files\nethers: files\nrpc: files\n");
+
+    /* The time zone says roughly where the machine is. A link that
+     * dangles, on a host without the zone files, reads as UTC too. */
+    if (symlink("/usr/share/zoneinfo/Etc/UTC", STAGE "/etc/localtime") < 0) die("symlink /etc/localtime");
+    make_file(STAGE "/etc/timezone", "Etc/UTC\n");
+}
+
 /* --identity none, the part that is files: see the note at `anonymous`.
- * Runs on the staged root, while EMPTY_FILE has its name and the host's
+ * Runs on the staged root, while spare_fd is open and the host's
  * /etc is still at /etc. The passwd entry keeps $HOME as the home
  * directory, so programs that ask passwd and programs that ask the
  * environment look in the same place. */
@@ -795,6 +920,12 @@ static void build_root(const char *cwd)
     /* Keep every mount change private to this namespace. */
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) die("make / private");
 
+    /* See spare_fd. The staging root goes on top and hides it. */
+    if (mount("tmpfs", STAGE, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755") < 0) die("mount spare files");
+    spare_fd = open(STAGE, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (spare_fd < 0) die("open spare files");
+    snprintf(empty_file, sizeof(empty_file), "/proc/self/fd/%d/empty", spare_fd);
+
     if (mount("tmpfs", STAGE, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755") < 0) die("mount staging root");
 
     make_dirs(STAGE "/tmp");
@@ -807,13 +938,14 @@ static void build_root(const char *cwd)
     add_dev();
 
     for (dir = system_dirs; *dir != NULL; dir++) {
-        add_system_dir(*dir);
+        if (anonymous && strcmp(*dir, "/etc") == 0) add_neutral_etc();
+        else add_system_dir(*dir);
     }
 
     /* User paths go in after the system dirs so that a --rw under /usr
      * or /etc lands on top of the read-only bind instead of under it. */
-    fd = open(EMPTY_FILE, O_WRONLY | O_CREAT, 0444);
-    if (fd < 0) die("create %s", EMPTY_FILE);
+    fd = open(empty_file, O_WRONLY | O_CREAT, 0444);
+    if (fd < 0) die("create the empty file");
     close(fd);
     for (i = 0; i < bind_count; i++) {
         add_bind(&binds[i]);
@@ -821,8 +953,7 @@ static void build_root(const char *cwd)
     }
     /* After the user's paths: these win over a bind of the same file. */
     if (anonymous) hide_identity();
-    /* The hidden files keep the inode; the name can go. */
-    if (unlink(EMPTY_FILE) < 0) die("unlink %s", EMPTY_FILE);
+    close(spare_fd);
 
     /* Swap the staged tree in as root and drop the old one. */
     make_dirs(STAGE "/oldroot");

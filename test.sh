@@ -1007,6 +1007,29 @@ if selected "--identity none: the machine id differs between runs"; then
 fi
 expect "--identity none: resolv.conf has no search domain" 0 "0" \
     --identity none sh -c 'grep -cv -e ^nameserver -e ^options /etc/resolv.conf; true'
+expect "--identity none: /etc holds no ssh keys, backups or system settings" 0 "0" \
+    --identity none sh -c 'ls -d /etc/ssh /etc/passwd- /etc/group- /etc/shadow /etc/fstab /etc/wsl.conf /etc/environment /etc/apt /etc/systemd 2>/dev/null | wc -l'
+expect "--identity none: /etc keeps what programs need" 0 "ok" \
+    --identity none sh -c 'for f in ld.so.cache passwd group hosts nsswitch.conf; do [ -s /etc/$f ] || echo missing $f; done; echo ok'
+expect "--identity none: /etc is read-only" 1 "*Read-only file system*" \
+    --identity none touch /etc/new
+expect "--identity none: names resolve from the files" 0 "user sand" \
+    --identity none sh -c 'echo $(getent passwd 1000 | cut -d: -f1) $(getent hosts sand | sed "s/.* //")'
+expect "--identity none: the time zone is UTC" 0 "UTC +0000 Etc/UTC" \
+    --identity none sh -c 'echo $(date +%Z) $(date +%z) $(cat /etc/timezone)'
+if selected "--identity none: --ro brings one file of /etc back"; then
+    if [ -r /etc/fstab ]; then
+        run --identity none --ro /etc/fstab sh -c '[ -e /etc/fstab ] && [ ! -e /etc/systemd ] && echo back'
+        if [ "$status" = 0 ] && [ "$out" = back ]; then ok "--identity none: --ro brings one file of /etc back"
+        else bad "--identity none: --ro brings one file of /etc back" "$out"; fi
+    else skipped "--identity none: --ro brings one file of /etc back" "no /etc/fstab"; fi
+fi
+expect "--identity none: --ro /etc brings the host's back, names still covered" 0 "$(ls /etc | wc -l) sand 3" \
+    --identity none --ro /etc sh -c 'echo $(ls /etc | wc -l) $(cat /etc/hostname) $(grep -c . /etc/passwd)'
+expect "--identity none: sand runs inside it" 0 "user user" \
+    --identity none --ro "$SAND" sh -c "echo \$($SAND id -un) \$($SAND --identity none id -un)"
+expect "a hidden file can be shown by a sand inside" 0 "0" \
+    --ro "$SAND" --hide file "$SAND" --ro file sh -c 'wc -c < file'
 expect "--identity none: init's command line is wiped" 0 "0" \
     --identity none --env MARK=findme sh -c 'tr -d "\0" < /proc/1/cmdline | wc -c'
 expect "--identity none: the command keeps its arguments" 0 "one two" \

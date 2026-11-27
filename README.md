@@ -164,7 +164,7 @@ error names the place:
 ## Identity
 
 By default the command is you: your user name and uid, the host's
-`/etc`. `--identity none` takes the names out, for a program that
+`/etc` and time zone. `--identity none` takes the names out, for a program that
 should not learn, or pass on, whose machine it runs on. Many do
 without being asked: `ssh` offers the local user name, mail and
 Windows protocols send the host name, crash reports and telemetry
@@ -178,10 +178,25 @@ What changes:
 - The user is `user`, uid and gid 1000, whatever yours are. Your files
   appear as that user's, and what the command writes under `--rw` is
   yours on the host. `USER` is set to match.
-- `/etc` is still the host's, with these files replaced: `passwd` and
-  `group` (root, user and nobody), `hostname` and `hosts` (`sand`),
-  `machine-id` (random, new on every run), and `subuid`, `subgid` and
-  `mailname` (empty).
+- `/etc` holds a short list of the host's files and nothing else. A
+  machine keeps its names there, in more places than can be listed:
+  the ssh host keys, the backups of `passwd`, `wsl.conf`, saved
+  networks, a company's package mirror, proxy or Kerberos realm. What
+  stays is what programs need to run and what packages put there for
+  their language: the loader's files, `alternatives`, `ssl`,
+  `ca-certificates` and `pki`, the shells' startup files (not
+  `profile.d`), `terminfo`, `inputrc`, `services`, `protocols`,
+  `mime.types`, `fonts`, the `*-release` files, and `python*`, `java*`,
+  `perl`, `php`, `R`, `dotnet`, `vim`, `nanorc`, `xml`, `sgml`. The
+  full list is `etc_shown` in `sand.c`.
+- A program that misses a file says so, and `--ro /etc/NAME` adds it.
+  `--ro /etc` shows the whole directory again, with the files below
+  still replaced.
+- Written by sand: `passwd` and `group` (root, user and nobody),
+  `hostname` and `hosts` (`sand`), `machine-id` (random, new on every
+  run), and `nsswitch.conf` (names come from these files and DNS).
+- The time zone is UTC: `localtime` and `timezone` say so, and `TZ` is
+  not passed in.
 - `resolv.conf` keeps its `nameserver` and `options` lines and loses
   the rest. A `search` domain is more than a line in a file: the
   resolver appends it to a name that fails, so a mistyped
@@ -206,10 +221,11 @@ then `/proc/self/mountinfo` lists each visible path with where it
 comes from on the host, and nothing short of leaving out `/proc`
 would hide that.
 
-Also left as they are: the time zone and `LANG`, which say roughly
-where you are (`--hide /etc/localtime`, `--env LANG=C.UTF-8`); the
-rest of `/etc`, where a company's certificate, Kerberos realm or
-package mirror may be named (`--hide` each); the files you show, such
+Also left as they are: `LANG`, which says roughly where you are
+(`--env LANG=C.UTF-8`); the certificate bundle under `/etc/ssl`, which
+includes any certificate added on this machine, a company's for
+example; `/usr/local`, with whatever was installed there by hand; the
+files you show, such
 as a git history with your name on every commit; and the machine
 itself: processor, kernel version, installed software. With `--net
 host` the interfaces and their addresses are the host's, and the

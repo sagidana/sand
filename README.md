@@ -9,6 +9,7 @@ restrictions. One C file, Linux only, no root, no dependencies.
     sand --net host curl https://example.com
     sand --net host --allow :443 curl https://example.com
     sand --learn net pip install requests  allow everything, log what it reached
+    sand --identity none ./tool            as a user called user, on a machine called sand
     sand -p dev make                       flags written once, in ~/.config/sand/dev
 
 The sandbox is built from Linux namespaces: the command gets its own
@@ -89,6 +90,7 @@ what nesting uses.
     --allow RULE         with --net host: allow matching traffic
     --block RULE         with --net host: block matching traffic
     --learn net          the host's network, nothing blocked, every destination and lookup logged
+    --identity none|host a user called user on a machine called sand, or yours (default)
     COMMAND [ARG]...     run COMMAND instead of $SHELL
 
 The first word that is not a flag starts the command. A command whose
@@ -147,6 +149,7 @@ you want to `~/.config/sand`:
     pypi     the names pip talks to, https only
     github   github.com and its content hosts, https and ssh
     rw       the current directory is writable
+    anon     a user called user on a machine called sand
     home     the home directory read-only, minus keys and credentials
 
 The command's exit status is returned. A command that cannot be found
@@ -157,6 +160,63 @@ error names the place:
     $ sand claude
     sand: claude: No such file or directory
     sand: on the host it is /home/s/.local/bin/claude; pass --ro /home/s/.local/bin/claude
+
+## Identity
+
+By default the command is you: your user name and uid, the host's
+`/etc`. `--identity none` takes the names out, for a program that
+should not learn, or pass on, whose machine it runs on. Many do
+without being asked: `ssh` offers the local user name, mail and
+Windows protocols send the host name, crash reports and telemetry
+collect both along with the machine id.
+
+    $ sand --identity none id
+    uid=1000(user) gid=1000(user) groups=1000(user),65534(nogroup)
+
+What changes:
+
+- The user is `user`, uid and gid 1000, whatever yours are. Your files
+  appear as that user's, and what the command writes under `--rw` is
+  yours on the host. `USER` is set to match.
+- `/etc` is still the host's, with these files replaced: `passwd` and
+  `group` (root, user and nobody), `hostname` and `hosts` (`sand`),
+  `machine-id` (random, new on every run), and `subuid`, `subgid` and
+  `mailname` (empty).
+- `resolv.conf` keeps its `nameserver` and `options` lines and loses
+  the rest. A `search` domain is more than a line in a file: the
+  resolver appends it to a name that fails, so a mistyped
+  `host.example.org` goes out again as `host.example.org.corp.example.com`,
+  to whatever nameserver is asked. Short names such as `build01`
+  no longer resolve; write them in full.
+- The NIS domain name is unset, as the host name `sand` always is.
+- `/proc/1/cmdline`, which otherwise shows the whole `sand` command
+  line with its paths, is blank. `/proc/cmdline`, the boot id and
+  `/proc/bus` are empty.
+- `PATH` loses the entries that do not exist inside. They were of no
+  use there, and some carry a name (on WSL, the Windows user's).
+
+What does not change is paths. Everything is still at its own path,
+`HOME` is still your home directory and the `passwd` entry for `user`
+names it too, so a program finds its files where it left them. A home
+directory called `/home/alice` therefore gives the name away as soon
+as the cwd or a `--ro` is under it; for work that must not carry it,
+use a directory outside, such as `/work/project`, and
+`--env HOME=/tmp` if nothing from the home directory is needed. Even
+then `/proc/self/mountinfo` lists each visible path with where it
+comes from on the host, and nothing short of leaving out `/proc`
+would hide that.
+
+Also left as they are: the time zone and `LANG`, which say roughly
+where you are (`--hide /etc/localtime`, `--env LANG=C.UTF-8`); the
+rest of `/etc`, where a company's certificate, Kerberos realm or
+package mirror may be named (`--hide` each); the files you show, such
+as a git history with your name on every commit; and the machine
+itself: processor, kernel version, installed software. With `--net
+host` the interfaces and their addresses are the host's, and the
+other end sees the address you come from.
+
+`--identity host` after it, on the command line or in a later profile
+line, turns it off again. The profile `anon` is this one flag.
 
 ## Network rules
 
@@ -413,8 +473,10 @@ may write anywhere and the changes are discarded afterwards. Overlay
 mounts are available to user namespaces and would provide it.
 
 Information in the system directories. `/etc` and `/proc` reveal
-host names, user lists, machine ids, CPU and memory details. `--hide`
-can cover individual paths; nothing hides them by default.
+host names, user lists, machine ids, CPU and memory details.
+`--identity none` replaces the ones that name the user and the
+machine, see Identity above, and `--hide` can cover individual paths;
+nothing hides them by default.
 
 A security boundary against the kernel. The sandbox is a policy tool
 built on unprivileged user namespaces, which are themselves a kernel

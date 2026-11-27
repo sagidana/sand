@@ -899,6 +899,59 @@ else
     skipped "terminal cases" "python3 not found"
 fi
 
+# --- identity ---------------------------------------------------------
+
+me=$(id -un)
+expect "--identity none is a user called user" 0 "user 1000 1000" \
+    --identity none sh -c 'echo $(id -un) $(id -u) $(id -g)'
+expect "--identity none sets USER, keeps HOME" 0 "user $HOME" \
+    --identity none sh -c 'echo $USER $HOME'
+expect "--identity none: passwd has three users, home is \$HOME" 0 "3 $HOME" \
+    --identity none sh -c 'echo $(grep -c . /etc/passwd) $(grep ^user: /etc/passwd | cut -d: -f6)'
+expect "--identity none: uid_map shows the new id only" 0 "1000 1000 1" \
+    --identity none sh -c 'echo $(cat /proc/self/uid_map)'
+expect "--identity none: files of the cwd are the user's" 0 "user hello" \
+    --identity none sh -c 'echo $(stat -c %U file) $(cat file)'
+if selected "--identity none: a file made under --rw is the caller's"; then
+    run --identity none --rw . touch made
+    if [ "$(stat -c %U "$WORK/made" 2>/dev/null)" = "$me" ]; then ok "--identity none: a file made under --rw is the caller's"
+    else bad "--identity none: a file made under --rw is the caller's" "$out $(ls -l "$WORK")"; fi
+    rm -f "$WORK/made"
+fi
+expect "--identity none: hostname and domain" 0 "sand (none) sand" \
+    --identity none sh -c 'echo $(cat /proc/sys/kernel/hostname) $(cat /proc/sys/kernel/domainname) $(cat /etc/hostname)'
+expect "--identity none: a machine id of 32 digits" 0 "0 32" \
+    --identity none sh -c 'echo $(tr -d "\n0-9a-f" < /etc/machine-id | wc -c) $(tr -d "\n" < /etc/machine-id | wc -c)'
+if selected "--identity none: the machine id differs between runs"; then
+    run --identity none cat /etc/machine-id; first=$out
+    run --identity none cat /etc/machine-id
+    if [ -n "$out" ] && [ "$out" != "$first" ] && [ "$out" != "$(cat /etc/machine-id 2>/dev/null)" ]; then ok "--identity none: the machine id differs between runs"
+    else bad "--identity none: the machine id differs between runs" "$first then $out"; fi
+fi
+expect "--identity none: resolv.conf has no search domain" 0 "0" \
+    --identity none sh -c 'grep -cv -e ^nameserver -e ^options /etc/resolv.conf; true'
+expect "--identity none: init's command line is wiped" 0 "0" \
+    --identity none --env MARK=findme sh -c 'tr -d "\0" < /proc/1/cmdline | wc -c'
+expect "--identity none: the command keeps its arguments" 0 "one two" \
+    --identity none echo one two
+expect "--identity none: kernel command line and boot id are empty" 0 "0" \
+    --identity none sh -c 'cat /proc/cmdline /proc/sys/kernel/random/boot_id | wc -c'
+if selected "--identity none: PATH loses what is not shown"; then
+    : > "$SAND_LOG"
+    out=$(cd "$WORK" && PATH="$T/other:$PATH" "$SAND" --identity none sh -c 'echo $PATH' 2>&1); status=$?
+    case $out in
+        *"$T/other"*|"") bad "--identity none: PATH loses what is not shown" "$out" ;;
+        *) ok "--identity none: PATH loses what is not shown" ;;
+    esac
+fi
+expect "--identity host after none turns it off" 0 "$me" \
+    --identity none --identity host id -un
+profile anon "identity none"
+expect "identity in a profile" 0 "user" \
+    -p anon id -un
+expect "--identity with another word fails" 1 "*expected none or host*" \
+    --identity some true
+
 # --- profiles ---------------------------------------------------------
 
 profile net "# comment" "net host" "" "env NET=1"

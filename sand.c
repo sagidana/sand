@@ -175,6 +175,24 @@ static int rule_count = 0;
  * destination, bind and lookup written to the log once. */
 static int learn_mode = 0;
 
+/* --identity none: the command is a user called "user" with uid 1000 on
+ * a machine called "sand". The files of /etc that name the user or the
+ * machine are covered with neutral ones, resolv.conf loses its search
+ * domains, and init's command line is wiped. Paths are left alone: a
+ * home directory that is shown keeps its name. */
+static int anonymous = 0;
+
+#define ANON_ID 1000
+#define ANON_NAME "user"
+
+/* The /etc/resolv.conf the command reads: the file itself, or where the
+ * link of that name points. */
+static const char *resolv_path = "/etc/resolv.conf";
+
+/* sand's own arguments, for init to wipe. */
+static int own_argc = 0;
+static char **own_argv = NULL;
+
 /* Whether the command runs under the seccomp filter and init brokers. */
 static int filtered(void)
 {
@@ -543,6 +561,108 @@ static void add_bind(const struct bind *b)
     if (symlink(b->dst, dst) < 0 && errno != EEXIST) die("symlink %s", b->link);
 }
 
+/* Files that stand in for others live on the /dev tmpfs, like
+ * EMPTY_FILE, and lose their name once bound. */
+#define COVER_FILE STAGE "/dev/.cover"
+
+/* Put TEXT in place of a file that is visible in the staged root. A
+ * path that is missing there, or is a link, is left as it is. */
+static void cover_file(const char *path, const char *text)
+{
+    char dst[STAGED_MAX];
+    struct stat st;
+    int fd;
+
+    snprintf(dst, sizeof(dst), STAGE "%s", path);
+    if (lstat(dst, &st) < 0 || !S_ISREG(st.st_mode)) return;
+    fd = open(COVER_FILE, O_WRONLY | O_CREAT | O_EXCL, 0444);
+    if (fd < 0) die("create %s", COVER_FILE);
+    if (write(fd, text, strlen(text)) < 0) die("write %s", COVER_FILE);
+    close(fd);
+    bind_path(COVER_FILE, dst, 1);
+    if (unlink(COVER_FILE) < 0) die("unlink %s", COVER_FILE);
+}
+
+/* The host's resolv.conf reduced to its nameserver and options lines. A
+ * search domain is left out: the resolver appends it to names that fail,
+ * which sends the domain to whatever nameserver is asked. */
+static void neutral_resolv_conf(char *out, size_t size)
+{
+    char line[512];
+    size_t n = 0;
+    FILE *file = fopen("/etc/resolv.conf", "r");
+
+    out[0] = '\0';
+    if (file == NULL) return;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strncmp(line, "nameserver", 10) != 0 && strncmp(line, "options", 7) != 0) continue;
+        if (n + strlen(line) + 2 > size) break;
+        n += snprintf(out + n, size - n, "%s", line);
+        if (out[n - 1] != '\n') {
+            out[n++] = '\n';
+            out[n] = '\0';
+        }
+    }
+    fclose(file);
+}
+
+/* --identity none, the part that is files: see the note at `anonymous`.
+ * Runs on the staged root, while EMPTY_FILE has its name and the host's
+ * /etc is still at /etc. The passwd entry keeps $HOME as the home
+ * directory, so programs that ask passwd and programs that ask the
+ * environment look in the same place. */
+static void hide_identity(void)
+{
+    static const char hex[] = "0123456789abcdef";
+    char text[PATH_MAX * 2 + 256];
+    unsigned char random[16];
+    char id[34];
+    const char *home = getenv("HOME");
+    const char *shell = getenv("SHELL");
+    int fd;
+    int i;
+
+    if (home == NULL || home[0] != '/') home = "/";
+    if (shell == NULL || shell[0] != '/') shell = "/bin/sh";
+    snprintf(text, sizeof(text),
+             "root:x:0:0:root:/root:/bin/sh\n"
+             ANON_NAME ":x:%d:%d:" ANON_NAME ":%s:%s\n"
+             "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+             ANON_ID, ANON_ID, home, shell);
+    cover_file("/etc/passwd", text);
+    snprintf(text, sizeof(text), "root:x:0:\n" ANON_NAME ":x:%d:\nnogroup:x:65534:\n", ANON_ID);
+    cover_file("/etc/group", text);
+    cover_file("/etc/hostname", "sand\n");
+    cover_file("/etc/hosts", "127.0.0.1 localhost sand\n::1 localhost ip6-localhost ip6-loopback\n");
+
+    /* A machine id of this run alone: programs that want one get one,
+     * and two runs cannot be told to be the same machine by it. */
+    fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0 || read(fd, random, sizeof(random)) != sizeof(random)) die("read /dev/urandom");
+    close(fd);
+    for (i = 0; i < 16; i++) {
+        id[i * 2] = hex[random[i] >> 4];
+        id[i * 2 + 1] = hex[random[i] & 15];
+    }
+    id[32] = '\n';
+    id[33] = '\0';
+    cover_file("/etc/machine-id", id);
+
+    neutral_resolv_conf(text, sizeof(text));
+    cover_file(resolv_path, text);
+
+    hide_path("/etc/subuid");
+    hide_path("/etc/subgid");
+    hide_path("/etc/mailname");
+
+    /* The kernel command line names disks by their ids, the boot id is
+     * the same in every sandbox until the reboot, and /proc/bus lists
+     * devices by the names their owner gave them. */
+    hide_path("/proc/cmdline");
+    hide_path("/proc/sys/kernel/random/boot_id");
+    hide_path("/proc/bus");
+}
+
 static void add_dev(void)
 {
     const char **name;
@@ -618,6 +738,8 @@ static void build_root(const char *cwd)
         add_bind(&binds[i]);
         if (!binds[i].hide) close(binds[i].fd);
     }
+    /* After the user's paths: these win over a bind of the same file. */
+    if (anonymous) hide_identity();
     /* The hidden files keep the inode; the name can go. */
     if (unlink(EMPTY_FILE) < 0) die("unlink %s", EMPTY_FILE);
 
@@ -2444,10 +2566,11 @@ static void unshare_failed(void)
 }
 
 /* Make a user namespace with our own uid/gid mapped to the same
- * numbers, the one mapping an unprivileged process may write. The ids
+ * numbers, or with RENAME to ANON_ID: a single id of our own, to any
+ * number, is the one mapping an unprivileged process may write. The ids
  * are read first: inside the new namespace, before the map, they read
  * as the overflow id. */
-static void own_user_namespace(int flags)
+static void own_user_namespace(int flags, int rename)
 {
     uid_t uid = getuid();
     gid_t gid = getgid();
@@ -2455,9 +2578,9 @@ static void own_user_namespace(int flags)
 
     if (unshare(CLONE_NEWUSER | flags) < 0) unshare_failed();
     write_file("/proc/self/setgroups", "deny");
-    snprintf(map, sizeof(map), "%u %u 1", gid, gid);
+    snprintf(map, sizeof(map), "%u %u 1", rename ? ANON_ID : gid, gid);
     write_file("/proc/self/gid_map", map);
-    snprintf(map, sizeof(map), "%u %u 1", uid, uid);
+    snprintf(map, sizeof(map), "%u %u 1", rename ? ANON_ID : uid, uid);
     write_file("/proc/self/uid_map", map);
 }
 
@@ -2513,6 +2636,34 @@ static void explain_missing(void)
     }
 }
 
+/* --identity none: PATH without the entries the sandbox does not show.
+ * They are of no use inside, and those under another home directory
+ * (on WSL, the Windows user's) carry a name. */
+static char *visible_path(const char *path)
+{
+    char *out = malloc(strlen(path) + 1);
+    char *entry;
+    const char *p;
+    const char *end;
+    size_t n = 0;
+
+    if (out == NULL) die("malloc");
+    for (p = path; ; p = end + 1) {
+        end = strchrnul(p, ':');
+        entry = strndup(p, end - p);
+        if (entry == NULL) die("strndup");
+        if (access(entry, F_OK) == 0) {
+            if (n > 0) out[n++] = ':';
+            memcpy(out + n, entry, end - p);
+            n += end - p;
+        }
+        free(entry);
+        if (*end == '\0') break;
+    }
+    out[n] = '\0';
+    return out;
+}
+
 static void run_command(void)
 {
     const char *shell = getenv("SHELL");
@@ -2528,7 +2679,9 @@ static void run_command(void)
 
     for (name = kept_env; *name != NULL; name++) {
         value = getenv(*name);
+        if (anonymous && strcmp(*name, "USER") == 0) value = ANON_NAME;
         if (value == NULL) continue;
+        if (anonymous && strcmp(*name, "PATH") == 0) value = visible_path(value);
         if (asprintf(&entry, "%s=%s", *name, value) < 0) die("asprintf");
         set_env(env, &n, entry);
     }
@@ -2547,7 +2700,7 @@ static void run_command(void)
      * non-dumpable from init, which would make /proc/self root's;
      * exec resets it anyway. */
     if (prctl(PR_SET_DUMPABLE, 1) < 0) die("prctl");
-    own_user_namespace(0);
+    own_user_namespace(0, 0);
 
     if (filtered()) {
         /* Tell init the listener's fd number, wait until it has taken a
@@ -2598,6 +2751,7 @@ static int run_init(const char *cwd)
     int number;
     int pidfd;
     int listener = -1;
+    int i;
     sigset_t chld;
 
     /* If sand goes away, even by SIGKILL, so does the sandbox: killing
@@ -2625,6 +2779,14 @@ static int run_init(const char *cwd)
     if (!host_network) loopback_up();
     build_root(cwd);
     if (sethostname("sand", 4) < 0) die("sethostname");
+    if (anonymous) {
+        if (setdomainname("(none)", 6) < 0) die("setdomainname");
+        /* /proc/1/cmdline is readable by the command, and holds every
+         * path and profile name sand was started with. */
+        for (i = 0; i < own_argc; i++) {
+            memset(own_argv[i], 0, strlen(own_argv[i]));
+        }
+    }
 
     if (filtered()) {
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, notify_socket) < 0) die("socketpair");
@@ -2662,7 +2824,9 @@ static void enter_namespaces(void)
     int flags = CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS;
 
     if (!host_network) flags |= CLONE_NEWNET;
-    own_user_namespace(flags);
+    /* Renamed here, in the outer namespace: the command's uid_map then
+     * shows the new id on both sides. */
+    own_user_namespace(flags, anonymous);
 }
 
 /* A leading ~ stands for the home directory, for paths written in a
@@ -2759,6 +2923,7 @@ static void add_resolv_conf(void)
     binds[bind_count].dst = dst;
     binds[bind_count].read_only = 1;
     bind_count++;
+    resolv_path = dst;
 }
 
 static int parse_number(const char *text, int lo, int hi, const char *what)
@@ -2987,6 +3152,39 @@ static void set_learn(const char *arg)
     rule_count = 0;
 }
 
+/* --identity none|host: see the note at `anonymous`. */
+static void set_identity(const char *arg)
+{
+    if (strcmp(arg, "none") == 0) {
+        anonymous = 1;
+        return;
+    }
+    if (strcmp(arg, "host") == 0) {
+        anonymous = 0;
+        return;
+    }
+    fail("--identity: expected none or host, got %s", arg);
+}
+
+/* Init wipes sand's arguments, which is where the command's words are:
+ * give the command a copy of its own. */
+static void copy_command(void)
+{
+    char **copy;
+    int count = 0;
+    int i;
+
+    if (command == NULL) return;
+    while (command[count] != NULL) count++;
+    copy = calloc(count + 1, sizeof(*copy));
+    if (copy == NULL) die("calloc");
+    for (i = 0; i < count; i++) {
+        copy[i] = strdup(command[i]);
+        if (copy[i] == NULL) die("strdup");
+    }
+    command = copy;
+}
+
 /* Profiles are files of flags under $XDG_CONFIG_HOME/sand, by default
  * ~/.config/sand. One flag per line, the same words as on the command
  * line with or without the dashes; `profile NAME` includes another
@@ -3090,6 +3288,10 @@ static int apply_flag(const char *name, const char *value)
         set_learn(value);
         return 1;
     }
+    if (strcmp(name, "identity") == 0) {
+        set_identity(value);
+        return 1;
+    }
     if (strcmp(name, "allow") == 0) {
         add_rule(value, 1);
         return 1;
@@ -3107,7 +3309,7 @@ static int apply_flag(const char *name, const char *value)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: sand [-p NAME | --ro PATH | --rw PATH | --hide PATH | --env NAME[=VALUE] | --net none|host | --learn net | --allow RULE | --block RULE]... [COMMAND [ARG]...]\n");
+    fprintf(stderr, "usage: sand [-p NAME | --ro PATH | --rw PATH | --hide PATH | --env NAME[=VALUE] | --net none|host | --learn net | --allow RULE | --block RULE | --identity none|host]... [COMMAND [ARG]...]\n");
     fprintf(stderr, "  -p, --profile NAME load the flags in ~/.config/sand/NAME\n");
     fprintf(stderr, "  --ro PATH          also make PATH visible, read-only\n");
     fprintf(stderr, "  --rw PATH          also make PATH visible, writable\n");
@@ -3118,6 +3320,7 @@ static void usage(void)
     fprintf(stderr, "  --allow RULE       with --net host: allow matching traffic\n");
     fprintf(stderr, "  --block RULE       with --net host: block matching traffic\n");
     fprintf(stderr, "  --learn net        the host's network, nothing blocked, every destination and lookup logged\n");
+    fprintf(stderr, "  --identity none    a user called user on a machine called sand; host (default) keeps yours\n");
     fprintf(stderr, "  COMMAND [ARG]...   run COMMAND instead of $SHELL; -- before it if it starts with -\n");
     fprintf(stderr, "RULE = [src:][ADDR[/PREFIX]][:PORT[-PORT]] | all, e.g. :443, 10.0.0.0/8, [::1]:53, src:8080.\n");
     fprintf(stderr, "Flags may repeat; a later flag wins. Use --rw . for a writable cwd.\n");
@@ -3139,6 +3342,8 @@ int main(int argc, char **argv)
     add_path(cwd, 1, 0);
     add_resolv_conf();
     sand_pid = getpid();
+    own_argc = argc;
+    own_argv = argv;
 
     load_profile("default", 0);
 
@@ -3167,6 +3372,7 @@ int main(int argc, char **argv)
     if (rule_count > 0 && !host_network) fail("--allow and --block need --net host");
     if (rule_count > 0 && learn_mode) fail("--allow and --block do not apply with --learn, which allows everything and logs it");
     if (filtered()) open_log();
+    if (anonymous) copy_command();
     if (has_name_rules() || learn_mode) read_nameservers();
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("no_new_privs");

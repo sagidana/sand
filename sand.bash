@@ -10,7 +10,7 @@ _sand()
     local i
     for ((i = 1; i < cword; i++)); do
         case ${words[i]} in
-            -p|--profile|--ro|--rw|--hide|--env|--net|--learn|--allow|--block)
+            -p|--profile|--ro|--rw|--hide|--env|--net|--learn|--allow|--block|--identity)
                 ((i++))
                 ;;
             --)
@@ -48,13 +48,17 @@ _sand()
             COMPREPLY=($(compgen -W 'net' -- "$cur"))
             return
             ;;
+        --identity)
+            COMPREPLY=($(compgen -W 'none host' -- "$cur"))
+            return
+            ;;
         --allow|--block)
             return
             ;;
     esac
 
     if [[ $cur == -* ]]; then
-        COMPREPLY=($(compgen -W '-p --profile --ro --rw --hide --env --net --learn --allow --block --' -- "$cur"))
+        COMPREPLY=($(compgen -W '-p --profile --ro --rw --hide --env --net --learn --allow --block --identity --' -- "$cur"))
         return
     fi
     # An empty command word would list every program on PATH, which

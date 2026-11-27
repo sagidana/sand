@@ -812,19 +812,33 @@ static void add_neutral_etc(void)
     make_file(STAGE "/etc/timezone", "Etc/UTC\n");
 }
 
+/* The value the command gets for NAME: the last --env that sets it,
+ * else sand's own. */
+static const char *command_env(const char *name)
+{
+    size_t len = strlen(name);
+    int i;
+
+    for (i = extra_env_count - 1; i >= 0; i--) {
+        if (strncmp(extra_env[i], name, len) == 0 && extra_env[i][len] == '=') return extra_env[i] + len + 1;
+    }
+    return getenv(name);
+}
+
 /* --identity none, the part that is files: see the note at `anonymous`.
  * Runs on the staged root, while spare_fd is open and the host's
- * /etc is still at /etc. The passwd entry keeps $HOME as the home
- * directory, so programs that ask passwd and programs that ask the
- * environment look in the same place. */
+ * /etc is still at /etc. The passwd entry has the command's $HOME as
+ * the home directory (the host's, or the one --env sets), so programs
+ * that ask passwd and programs that ask the environment look in the
+ * same place. */
 static void hide_identity(void)
 {
     static const char hex[] = "0123456789abcdef";
     char text[PATH_MAX * 2 + 256];
     unsigned char random[16];
     char id[34];
-    const char *home = getenv("HOME");
-    const char *shell = getenv("SHELL");
+    const char *home = command_env("HOME");
+    const char *shell = command_env("SHELL");
     int fd;
     int i;
 

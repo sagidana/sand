@@ -985,6 +985,8 @@ expect "--identity none sets USER, keeps HOME" 0 "user $HOME" \
     --identity none sh -c 'echo $USER $HOME'
 expect "--identity none: passwd has three users, home is \$HOME" 0 "3 $HOME" \
     --identity none sh -c 'echo $(grep -c . /etc/passwd) $(grep ^user: /etc/passwd | cut -d: -f6)'
+expect "--identity none: passwd follows --env HOME" 0 "/tmp /tmp" \
+    --identity none --env HOME=/tmp sh -c 'echo $HOME $(grep ^user: /etc/passwd | cut -d: -f6)'
 expect "--identity none: uid_map shows the new id only" 0 "1000 1000 1" \
     --identity none sh -c 'echo $(cat /proc/self/uid_map)'
 expect "--identity none: files of the cwd are the user's" 0 "user hello" \

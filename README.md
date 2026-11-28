@@ -53,14 +53,29 @@ An empty root containing only:
   so a shell and the system's programs work
 - the current working directory, read-only, at its own absolute path
 - any paths given with `--ro` or `--rw`, at their own paths
-- a fresh empty `/tmp`, a fresh `/proc`, and a minimal `/dev` with
-  `null`, `zero`, `random`, `urandom`, `tty`, the stdin/stdout/stderr
-  links, a private `/dev/shm` and a private set of pseudo-terminals
+- a fresh empty `/tmp`, a fresh `/proc`, and a minimal read-only `/dev`
+  with `null`, `zero`, `random`, `urandom`, `tty`, the
+  stdin/stdout/stderr links, a private `/dev/shm` and a private set of
+  pseudo-terminals
 
 Nothing else from the host exists: no `/home`, no `/root`, no `/var`,
 no `/opt`, no `/run`, no `/sys`. The environment is reduced to `PATH`,
 `TERM`, `HOME`, `USER`, `LANG` and `SHELL`, plus `SAND=1`. No-new-privs
 is set, so setuid programs such as `sudo` do nothing special.
+
+Two things that are neither a file nor an address are closed in every
+sandbox. The kernel's keyrings belong to no namespace, so the calls
+that reach them (`keyctl`, `add_key`, `request_key`) are absent: the
+command cannot read or change the keys of your session, a Kerberos
+ticket or the key of an encrypted directory among them. And the calls
+that put characters into the terminal's input as if you had typed them
+(`TIOCSTI`, the console's paste) or swap its line discipline are
+refused, so nothing is left behind for your shell to run once `sand`
+has exited.
+
+A file or a pipe that `sand` is started with reaches the command, as
+in `sand cmd 3<file`. A directory or a socket left open by whatever
+started `sand` does not: either would be a way around the sandbox.
 
 The terminal belongs to the command while it runs, as with `sudo`:
 Ctrl-C and Ctrl-Z go to it, not to `sand`, a shell inside has working
@@ -103,6 +118,12 @@ A symlink is shown as a link to its target, and the target at its own
 path, so `--ro ~/.local/bin/claude` works when the installer put a link
 there and the program under `~/.local/share`.
 `--net none` after network rules, or after `--learn net`, drops them.
+
+A `--hide` or `--ro` deep inside a `--rw` directory stays where it was
+put: the directories on the way down to it cannot be renamed or
+removed from inside (`Device or resource busy`), since a rename would
+carry the cover off with it. A `--hide` that cannot be applied ends
+`sand` before the command starts.
 
 ## Profiles
 
@@ -205,8 +226,8 @@ What changes:
   no longer resolve; write them in full.
 - The NIS domain name is unset, as the host name `sand` always is.
 - `/proc/1/cmdline`, which otherwise shows the whole `sand` command
-  line with its paths, is blank. `/proc/cmdline`, the boot id and
-  `/proc/bus` are empty.
+  line with its paths, is blank. `/proc/cmdline`, the boot id,
+  `/proc/bus` and the kernel's list of keys are empty.
 - `PATH` loses the entries that do not exist inside. They were of no
   use there, and some carry a name (on WSL, the Windows user's).
 
@@ -230,6 +251,13 @@ as a git history with your name on every commit; and the machine
 itself: processor, kernel version, installed software. With `--net
 host` the interfaces and their addresses are the host's, and the
 other end sees the address you come from.
+
+On WSL2 the empty `/proc` files do not hold against a command that
+looks for them: a namespace of its own lets it mount a second `/proc`
+or a `/sys`, with the kernel command line, the boot id and the ids of
+the disks. Elsewhere the kernel refuses that mount to a sandbox whose
+own `/proc` is partly covered; WSL2 keeps complete ones outside the
+root, which is all the kernel asks for.
 
 `--identity host` after it, on the command line or in a later profile
 line, turns it off again. The profile `anon` is this one flag.
@@ -523,6 +551,14 @@ rules, and an inner one with rules stops with a message there too.
 `test.sh` runs the built binary on small cases and prints one line per
 case. The listener and terminal cases need `python3`.
 
+A good part of it is attempts to get out: around the rules with
+addresses in forms the kernel takes and a careless check does not, at
+the broker with lengths that do not add up, out from under a `--hide`
+by renaming and unmounting, at the keyrings and the terminal, through
+descriptors that were left open. Run it outside any sandbox: inside
+one that filters, the calls aimed at the broker would reach that
+sandbox's broker instead, and those cases are skipped.
+
 ## Not covered
 
 Things this tool does not do today. Some are planned, some are out of
@@ -573,12 +609,35 @@ host names, user lists, machine ids, CPU and memory details.
 machine, see Identity above, and `--hide` can cover individual paths;
 nothing hides them by default.
 
-A security boundary against the kernel. The sandbox is a policy tool
-built on unprivileged user namespaces, which are themselves a kernel
-attack surface. It keeps honest programs from touching what they
-should not and makes mistakes harmless. It is not a defense against a
-kernel exploit, and apart from the network filter there is no seccomp
-syscall allowlist.
+A security boundary against the kernel. The sandbox is built on
+unprivileged user namespaces, which are themselves a kernel attack
+surface, and the command can make almost every system call there is:
+the filters only take away the keyrings, the terminal's input and,
+under network rules, the socket calls the broker answers. A bug in the
+kernel that a program can reach is a way out.
+
+The terminal as a shared thing. The command is in your terminal
+session so that Ctrl-C, Ctrl-Z, `fg` and `bg` work. A `sand` started
+in the background, or with its input and output redirected, can still
+open the terminal, take it from the program in front and read what is
+typed there; and what a command changed with `stty` is not put back.
+Run what you do not trust at all outside the terminal's session and
+with its input from elsewhere, `setsid sand ... < /dev/null`: it can
+then still write to the terminal, but not read from it or take it.
+
+A file handed in by redirection. With `sand cmd < file` the command
+can open that same file again for writing through `/proc/self/fd/0`,
+if you may write it, though it was opened for reading and its
+directory is not shown; with `> file` it can read what the file held.
+Hand it over through a pipe (`cat file | sand cmd`) or show it with
+`--ro` where that matters.
+
+The control group. On a desktop the sandbox is in the same cgroup as
+the terminal it was started from, and that cgroup is the user's to
+manage. A command that makes namespaces of its own can mount the
+cgroup tree and may be able to freeze or kill what is in the group
+with it. Starting `sand` in a scope of its own (`systemd-run --user
+--scope sand ...`) keeps that to the sandbox.
 
 Linux only. Namespaces are a Linux feature.
 WSL2 works, WSL1 does not.

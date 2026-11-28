@@ -451,6 +451,163 @@ ok" \
         --net host --allow src:localhost true
     expect "bad name" 1 "*bad name: bad..name*" \
         --net host --allow bad..name true
+    # --- ways around the rules ---
+    # Calls made by hand, the way a program out to get past the broker
+    # would make them: an address in a form the kernel takes and a
+    # careless check does not, and lengths that do not add up.
+    cat > "$T/esc.py" <<'PY'
+import ctypes, os, socket, struct, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+what = sys.argv[1]
+port = int(sys.argv[2]) if len(sys.argv) > 2 else 9
+
+def result(r):
+    print(os.strerror(ctypes.get_errno()) if r < 0 else "passed %d" % r)
+
+def in6(text, port):
+    return struct.pack("=H", socket.AF_INET6) + struct.pack("!HI", port, 0) + socket.inet_pton(socket.AF_INET6, text) + bytes(4)
+
+def in4(family, text, port):
+    return struct.pack("=H", family) + struct.pack("!H", port) + socket.inet_aton(text) + bytes(8)
+
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+class msghdr(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("namelen", ctypes.c_uint),
+                ("iov", ctypes.POINTER(iovec)), ("iovlen", ctypes.c_size_t),
+                ("control", ctypes.c_void_p), ("controllen", ctypes.c_size_t),
+                ("flags", ctypes.c_int)]
+
+def alive():
+    # The broker still answers: a call it allows goes through.
+    socket.create_connection(("127.0.0.1", port), 5)
+    print("alive")
+
+if what == "short6":
+    # An IPv6 address without the scope id: 24 bytes, which the kernel takes.
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    result(libc.connect(s.fileno(), in6(sys.argv[3], port)[:24], 24))
+elif what == "unspec-sendto":
+    # AF_UNSPEC in a datagram's address means IPv4 to the kernel.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    result(libc.sendto(s.fileno(), b"x", 1, 0, in4(0, "127.0.0.1", port), 16))
+elif what == "unspec-bind":
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    result(libc.bind(s.fileno(), in4(0, "0.0.0.0", 0), 16))
+elif what == "unspec-connect":
+    # Here it means disconnect, which a program may do.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    result(libc.connect(s.fileno(), in4(0, "0.0.0.0", 0), 16))
+elif what == "other-family":
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    result(libc.connect(s.fileno(), in4(socket.AF_UNIX, "127.0.0.1", port), 16))
+elif what == "iov-wrap":
+    # Two lengths that add up to zero in 64 bits.
+    size = 1 << 20
+    buf = ctypes.create_string_buffer(size)
+    iov = (iovec * 2)(iovec(ctypes.addressof(buf), size), iovec(ctypes.addressof(buf), (1 << 64) - size))
+    mh = msghdr(None, 0, iov, 2, None, 0, 0)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    result(libc.sendmsg(s.fileno(), ctypes.byref(mh), socket.MSG_DONTWAIT))
+    alive()
+elif what == "iov-many":
+    # As many pieces as the broker takes, all honest.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    print(s.sendmsg([b"x"] * 1024, [], 0, ("127.0.0.1", port)))
+elif what == "cmsg-wrap":
+    # A control message whose length runs past the end of memory.
+    control = ctypes.create_string_buffer(struct.pack("=Qii", (1 << 64) - 8, socket.SOL_SOCKET, socket.SCM_RIGHTS), 16)
+    name = ctypes.create_string_buffer(struct.pack("=H", socket.AF_UNIX) + b"nowhere\0")
+    buf = ctypes.create_string_buffer(b"x")
+    iov = (iovec * 1)(iovec(ctypes.addressof(buf), 1))
+    mh = msghdr(ctypes.addressof(name), 10, iov, 1, ctypes.addressof(control), 16, 0)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    result(libc.sendmsg(s.fileno(), ctypes.byref(mh), 0))
+    alive()
+elif what == "layer-self":
+    # Rules handed in by a process that is not the init of a sandbox.
+    head = struct.pack("=IIiiii", 0x73616e64, 428, 1, 2, 1, 0)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        print("passed", s.sendto(head, b"\0sand"))
+    except OSError as e:
+        print(e.strerror)
+elif what == "layer-refused":
+    # As the init of a pid namespace of its own, hand in rules that
+    # are refused, more often than init has descriptors to lose.
+    if libc.unshare(0x10000000 | 0x20000000) < 0:
+        raise OSError(ctypes.get_errno(), "unshare")
+    pid = os.fork()
+    if pid == 0:
+        message = struct.pack("=IIiiii", 0x73616e64, 428, 0, 2, 1, 1) + b"\xff" * 428
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        codes = set()
+        for _ in range(1200):
+            try:
+                s.sendto(message, b"\0sand")
+                codes.add(0)
+            except OSError as e:
+                codes.add(e.errno)
+        print("refused with", sorted(codes), flush=True)
+        os._exit(0)
+    os.waitpid(pid, 0)
+    alive()
+PY
+    esc="python3 $T/esc.py"
+    # Inside another sandbox the rules of the ones started here are
+    # handed to that sandbox's broker, and so are the calls below: the
+    # three that are attacks on the broker would be aimed at the sand
+    # this suite runs in, not the one under test, and an older one
+    # dies of them, taking the suite and everything else in it along.
+    outer_filter=0
+    grep -q '^Seccomp:[[:space:]]*2' /proc/self/status 2>/dev/null && outer_filter=1
+    expect "an IPv6 address without the scope id is judged" 0 "*blocked connection to ::1 port 9*unreachable" \
+        --net host --block ::1 --ro "$T/esc.py" $esc short6 9 ::1
+    expect "and so is an IPv4 one written in it" 0 "*blocked connection to 127.0.0.1 port $PORT*unreachable" \
+        --net host --block 127.0.0.0/8 --ro "$T/esc.py" $esc short6 $PORT ::ffff:127.0.0.1
+    expect "which passes where the rules allow it" 0 "passed 0" \
+        --net host --allow 127.0.0.1:$PORT --ro "$T/esc.py" $esc short6 $PORT ::ffff:127.0.0.1
+    expect "a datagram to an AF_UNSPEC address is judged as IPv4" 0 "*blocked connection to 127.0.0.1 port 9*unreachable" \
+        --net host --block 127.0.0.0/8 --ro "$T/esc.py" $esc unspec-sendto 9
+    expect "and passes where the rules allow it" 0 "passed 1" \
+        --net host --allow 127.0.0.1:9 --ro "$T/esc.py" $esc unspec-sendto 9
+    expect "a bind to an AF_UNSPEC address is judged as IPv4" 0 "*blocked bind to 0.0.0.0 port 0*ermission denied" \
+        --net host --block src:all --ro "$T/esc.py" $esc unspec-bind
+    expect "a connect to AF_UNSPEC still disconnects" 0 "passed 0" \
+        --net host --allow :$PORT --ro "$T/esc.py" $esc unspec-connect
+    expect "an address of another family on an IP socket is refused" 0 "*unreachable" \
+        --net host --block :1 --ro "$T/esc.py" $esc other-family $PORT
+    if [ $outer_filter = 0 ]; then
+        expect "send lengths that wrap are refused and the broker lives" 0 "Message too long"$'\n'"alive" \
+            --net host --allow :$PORT --ro "$T/esc.py" $esc iov-wrap $PORT
+        expect "a control length that wraps is refused and the broker lives" 0 "Invalid argument"$'\n'"alive" \
+            --net host --allow :$PORT --ro "$T/esc.py" $esc cmsg-wrap $PORT
+        # With few descriptors to lose, whatever the limit is here.
+        if selected "refused rules cost init no descriptors"; then
+            : > "$SAND_LOG"
+            out=$(cd "$WORK" && ulimit -n 256 && "$SAND" --net host --allow :$PORT --ro "$T/esc.py" $esc layer-refused $PORT 2>&1)
+            status=$?
+            verify "refused rules cost init no descriptors" 0 "refused with \[22\]"$'\n'"alive"
+        fi
+    else
+        skipped "attacks on the broker" "inside a sandbox that filters: they would hit its broker"
+    fi
+    expect "a send in as many pieces as allowed passes" 0 "1024" \
+        --net host --allow 127.0.0.1:9 --ro "$T/esc.py" $esc iov-many 9
+    expect "rules are taken from the init of a sandbox only" 0 "Operation not permitted" \
+        --net host --block :1 --ro "$T/esc.py" $esc layer-self
+    if selected "an abstract name is logged in printable characters"; then
+        run --net host --block :1 python3 -c 'import socket
+try: socket.socket(socket.AF_UNIX).connect(b"\0a\nb\033[2Jc d")
+except OSError: pass'
+        if [[ $out == *$'\033'* || $out != *"abstract socket @a?b?[2Jc?d"* || $(printf '%s\n' "$out" | grep -c .) != 1 ]]; then
+            bad "an abstract name is logged in printable characters" "output: $(printf '%s' "$out" | od -c | head -5)"
+        else
+            ok "an abstract name is logged in printable characters"
+        fi
+    fi
 else
     skipped "network rule cases" "python3 not found"
 fi
@@ -850,6 +1007,192 @@ if command -v python3 >/dev/null; then
         --net host --block :1 python3 -c 'import os, ctypes; l = ctypes.CDLL(None, use_errno=True); l.syscall(438, os.pidfd_open(1), 3, 0); print(os.strerror(ctypes.get_errno()))'
 fi
 
+# --- ways out ---------------------------------------------------------
+# What a command set on leaving would try, each of which has to fail.
+
+# A mount moves with the directory it is on: without more, renaming a
+# directory above a --hide or --ro inside --rw would free the path.
+mkdir -p "$T/deep/a/secret" "$T/deep/a/fixed" "$T/deep/top"
+echo key > "$T/deep/a/secret/key"
+echo private > "$T/deep/a/note"
+echo fixed > "$T/deep/a/fixed/file"
+D=$T/deep
+expect "a directory above a --hide cannot be renamed away" 0 "*busy*0" \
+    --rw "$D" --hide "$D/a/secret" sh -c "mv $D/a $D/b 2>&1; ls -A $D/a/secret | wc -l"
+expect "nor above a hidden file" 0 "*busy*0" \
+    --rw "$D" --hide "$D/a/note" sh -c "mv $D/a $D/b 2>&1; wc -c < $D/a/note"
+expect "nor above a --ro inside --rw" 2 "*busy*Read-only file system" \
+    --rw "$D" --ro "$D/a/fixed" sh -c "mv $D/a $D/b 2>&1; echo x > $D/a/fixed/file"
+expect "what is around the hidden path stays writable" 0 "written" \
+    --rw "$D" --hide "$D/a/secret" sh -c "echo x > $D/a/new && mkdir $D/a/dir && mv $D/top $D/moved && echo written"
+mv "$D/moved" "$D/top" 2>/dev/null
+rm -rf "$D/a/new" "$D/a/dir"
+expect "the hidden path itself cannot be renamed or removed" 0 "*busy*busy*0" \
+    --rw "$D" --hide "$D/a/secret" sh -c "mv $D/a/secret $D/a/s2 2>&1; rmdir $D/a/secret 2>&1; ls -A $D/a/secret | wc -l"
+if [ "$(cat "$T/deep/a/secret/key" 2>/dev/null)" = key ] && [ ! -e "$T/deep/b" ]; then
+    selected "the host's files are where they were" && ok "the host's files are where they were"
+else
+    selected "the host's files are where they were" && bad "the host's files are where they were" "$(ls -R "$T/deep")"
+fi
+if command -v unshare >/dev/null; then
+    # Root of a user namespace of its own, with a mount namespace to match.
+    expect "a new namespace cannot unmount a --hide" 0 "0" \
+        --rw "$D" --hide "$D/a/secret" unshare -Urm sh -c "umount $D/a/secret 2>/dev/null; umount -l $D/a/secret 2>/dev/null; mount --move $D/a/secret /tmp 2>/dev/null; ls -A $D/a/secret | wc -l"
+    expect "nor see under it through a copy of the tree" 0 "0" \
+        --rw "$D" --hide "$D/a/secret" unshare -Urm sh -c "mkdir /tmp/y; mount --bind $D/a /tmp/y 2>/dev/null; mount --rbind $D/a /tmp/y 2>/dev/null; umount /tmp/y/secret 2>/dev/null; ls -A /tmp/y/secret 2>/dev/null | wc -l"
+    expect "nor make a read-only path writable" 1 "*Read-only file system" \
+        unshare -Urm sh -c "mount -o remount,rw / 2>/dev/null; mount -o remount,bind,rw . 2>/dev/null; mount -o remount,bind,rw /usr 2>/dev/null; touch new"
+    expect "nor uncover /tmp or the root" 0 "kept" \
+        unshare -Urm sh -c "umount /tmp 2>/dev/null; umount -l /tmp 2>/dev/null; umount -l / 2>/dev/null; touch /tmp/kept && echo kept"
+    expect "a new namespace gains no capability over init" 1 "*ermission denied*" \
+        unshare -Ur cat /proc/1/environ
+else
+    skipped "new namespace cases" "unshare not found"
+fi
+
+# A path too long to look at in the staged root was once left shown.
+long=$T/long
+mkdir "$long"
+(
+    cd "$long" || exit 1
+    name=$(printf '%0200d' 0)
+    while [ $(( ${#PWD} + 201 )) -lt 4000 ]; do
+        mkdir "$name" && cd "$name" || exit 1
+    done
+    last=$(printf "%0$(( 4094 - ${#PWD} - 1 ))d" 0)
+    mkdir "$last" && cd "$last" && echo deep > secret
+    pwd > "$T/longpath"
+)
+LP=$(cat "$T/longpath" 2>/dev/null)
+if [ ${#LP} -eq 4094 ]; then
+    expect "a --hide that cannot be applied ends sand" 1 "*hide*" \
+        --rw "$long" --hide "$LP" true
+else
+    skipped "a --hide that cannot be applied ends sand" "no path of that length here"
+fi
+
+expect "the root and the system directories are read-only" 0 "none" \
+    sh -c 'touch /x /etc/x /usr/x /bin/x 2>/dev/null; ls /x /etc/x /usr/x /bin/x 2>/dev/null; echo none'
+expect "/dev takes no new names" 0 "*Read-only file system*Read-only file system*works" \
+    sh -c 'touch /dev/x 2>&1; ln -sf /tmp/fake /dev/ptmx 2>&1; echo x > /dev/null && touch /dev/shm/x && echo works'
+expect "/dev holds what sand put there" 0 "fd null ptmx pts random shm stderr stdin stdout tty urandom zero" \
+    sh -c 'echo $(ls /dev)'
+expect "there is no /sys" 2 "*No such file*" \
+    ls /sys
+expect "the old root leaves no mount behind" 0 "0" \
+    sh -c 'grep -c oldroot /proc/self/mountinfo; true'
+expect "init's files are closed to the command" 0 "5" \
+    sh -c '{ cat /proc/1/environ; ls /proc/1/fd; ls /proc/1/root/; ls /proc/1/cwd/; head -c1 /proc/1/mem; } 2>&1 | grep -c "ermission denied"'
+expect "init cannot be killed or stopped from inside" 0 "still here" \
+    sh -c 'kill -9 1; kill -STOP 1; sleep 0.2; echo still here'
+expect "the command has no capabilities and can gain none" 0 "0000000000000000 1" \
+    sh -c 'echo $(sed -n "s/^CapEff:.//p; s/^NoNewPrivs:.//p" /proc/self/status)'
+expect "the command holds no descriptor of sand's" 0 "0 1 2 3" \
+    sh -c 'echo $(ls /proc/self/fd)'
+expect "nor with a writable path, a hidden one and an identity" 0 "0 1 2 3" \
+    --rw "$D" --hide "$D/a/secret" --identity none sh -c 'echo $(ls /proc/self/fd)'
+expect "nor on the host's network" 0 "0 1 2 3" \
+    --net host sh -c 'echo $(ls /proc/self/fd)'
+expect "the environment is the kept names and no more" 0 "HOME LANG PATH PWD SAND SHELL TERM USER" \
+    sh -c 'echo $(env | cut -d= -f1 | grep -v "^_$" | sort)'
+
+# Descriptors sand is started with. A file or a pipe is handed on; a
+# directory would be a way around everything, and is not.
+if selected "an inherited directory is not handed on"; then
+    out=$(cd "$WORK" && "$SAND" sh -c 'ls /proc/self/fd/9/ 2>&1; echo $(ls /proc/self/fd)' 9< / 2>&1)
+    status=$?
+    verify "an inherited directory is not handed on" 0 "*No such file*0 1 2 3"
+fi
+if selected "an inherited file is handed on"; then
+    out=$(cd "$WORK" && "$SAND" sh -c 'cat <&9' 9< "$T/other/file" 2>&1)
+    status=$?
+    verify "an inherited file is handed on" 0 "other"
+fi
+if selected "an inherited pipe is handed on"; then
+    out=$(cd "$WORK" && echo piped | "$SAND" sh -c 'cat <&9' 9<&0 2>&1)
+    status=$?
+    verify "an inherited pipe is handed on" 0 "piped"
+fi
+
+if command -v python3 >/dev/null; then
+    if selected "an inherited socket is not handed on"; then
+        out=$(cd "$WORK" && python3 -c '
+import socket, subprocess, sys
+a, b = socket.socketpair()
+r = subprocess.run([sys.argv[1], "sh", "-c", "ls /proc/self/fd/%d 2>&1" % a.fileno()], pass_fds=[a.fileno()], capture_output=True, text=True)
+print(r.stdout + r.stderr)' "$SAND" 2>&1)
+        status=$?
+        verify "an inherited socket is not handed on" 0 "*No such file*"
+    fi
+    # The kernel's keyrings are in no namespace: the calls are absent.
+    expect "the kernel's keyrings are out of reach" 0 "Function not implemented Function not implemented Function not implemented" \
+        python3 -c '
+import ctypes, os, platform
+libc = ctypes.CDLL(None, use_errno=True)
+numbers = {"x86_64": (250, 248, 249), "aarch64": (219, 217, 218)}[platform.machine()]
+said = []
+for n in numbers:
+    libc.syscall(n, 0, 0, 0, 0, 0)
+    said.append(os.strerror(ctypes.get_errno()))
+print(" ".join(said))'
+    # Not on a terminal: the kernel would say "not a terminal" to all
+    # four. "Not permitted" is the filter, whatever the kernel allows.
+    expect "typing into the terminal is refused" 0 "Operation not permitted, Operation not permitted, Operation not permitted, Operation not permitted, Inappropriate ioctl for device" \
+        python3 -c '
+import ctypes, os, platform, termios
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_ulong, ctypes.c_void_p]
+ioctl = {"x86_64": 16, "aarch64": 29}[platform.machine()]
+buf = ctypes.create_string_buffer(b"x" * 64)
+said = []
+for request in (termios.TIOCSTI, termios.TIOCSTI | 1 << 32, 0x541C, termios.TIOCSETD, termios.TIOCGWINSZ):
+    libc.syscall(ioctl, 0, request, buf)
+    said.append(os.strerror(ctypes.get_errno()))
+print(", ".join(said))' < /dev/null
+fi
+expect "the cgroup path is not the host's" 0 "0" \
+    sh -c 'grep -vc ":/$" /proc/self/cgroup; true'
+
+# Nothing outlives the sandbox, and nothing inside reaches a process outside.
+if selected "nothing survives the end of the sandbox"; then
+    mark=3$(( $$ % 89999 + 10000 ))
+    run sh -c "(setsid sleep $mark &); (nohup sleep $mark >/dev/null 2>&1 &); sleep 0.3; echo started"
+    sleep 0.3
+    if [ "$out" = started ] && ! pgrep -f "sleep $mark" >/dev/null; then
+        ok "nothing survives the end of the sandbox"
+    else
+        bad "nothing survives the end of the sandbox" "output: $out; left: $(pgrep -af "sleep $mark")"
+        pkill -f "sleep $mark"
+    fi
+fi
+if selected "nothing survives sand being killed"; then
+    mark=4$(( $$ % 89999 + 10000 ))
+    (cd "$WORK" && exec "$SAND" sh -c "(setsid sleep $mark &); sleep $mark") >/dev/null 2>&1 &
+    victim=$!
+    sleep 0.7
+    kill -9 $victim 2>/dev/null
+    wait $victim 2>/dev/null
+    sleep 0.5
+    if ! pgrep -f "sleep $mark" >/dev/null; then
+        ok "nothing survives sand being killed"
+    else
+        bad "nothing survives sand being killed" "left: $(pgrep -af "sleep $mark")"
+        pkill -f "sleep $mark"
+    fi
+fi
+if selected "kill -1 inside reaches nothing outside"; then
+    sleep 60 &
+    bystander=$!
+    run sh -c 'kill -9 -1; echo unreachable'
+    if kill -0 $bystander 2>/dev/null; then
+        ok "kill -1 inside reaches nothing outside"
+    else
+        bad "kill -1 inside reaches nothing outside" "the process outside is gone"
+    fi
+    kill $bystander 2>/dev/null
+    wait $bystander 2>/dev/null
+fi
+
 # --- nesting ----------------------------------------------------------
 
 expect "sand inside sand" 0 "inner" \
@@ -1054,6 +1397,9 @@ expect "identity in a profile" 0 "user" \
 expect "--identity with another word fails" 1 "*expected none or host*" \
     --identity some true
 
+expect "identity none hides the kernel's key list" 0 "0 0" \
+    --identity none sh -c 'echo $(wc -c < /proc/keys) $(wc -c < /proc/key-users)'
+
 # --- profiles ---------------------------------------------------------
 
 profile net "# comment" "net host" "" "env NET=1"
@@ -1090,6 +1436,12 @@ expect "-p without a name gives usage" 2 "usage:*" \
     -p
 expect "no default profile is fine" 0 "none" \
     sh -c 'echo ${FOO:-none}'
+printf 'env FOO=fromcwd\nnet host\n' > "$WORK/default"
+cp "$WORK/default" "$WORK/.sand"
+mkdir -p "$WORK/sand" && cp "$WORK/default" "$WORK/sand/default"
+expect "a profile lying in the cwd is not read" 0 "none lo" \
+    sh -c 'echo ${FOO:-none} $(cut -d: -f1 /proc/net/dev | tail -n +3 | tr -d " ")'
+rm -rf "$WORK/default" "$WORK/.sand" "$WORK/sand"
 profile default "env FOO=default"
 expect "default profile is loaded first" 0 "default" \
     sh -c 'echo $FOO'

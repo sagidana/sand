@@ -98,6 +98,7 @@
 #include <sys/wait.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/openat2.h>
 #include <linux/seccomp.h>
 
 /* The new root is staged on a tmpfs mounted over this directory.
@@ -148,6 +149,13 @@ struct bind {
 static int spare_fd = -1;
 static int spare_count = 0;
 static char empty_file[64];
+
+/* The staged root, while it is built: its device, which tells a
+ * directory sand made from one of a bound tree, and a descriptor for
+ * resolving a path the way the command will, with the staged root as
+ * the root. */
+static dev_t stage_dev = 0;
+static int stage_fd = -1;
 
 #define MAX_BINDS 64
 
@@ -476,6 +484,7 @@ static void logline(const struct layer *l, const char *fmt, ...)
     struct tm tm;
     time_t now;
     va_list ap;
+    struct pollfd pfd;
     int fd = l->log_fd;
     int n;
 
@@ -489,6 +498,14 @@ static void logline(const struct layer *l, const char *fmt, ...)
     va_end(ap);
     if (n > (int)sizeof(buf) - 1) n = sizeof(buf) - 1;
     buf[n] = '\n';
+    /* Never wait to write a line: where it goes may be a pipe nobody
+     * reads or a stopped terminal, the command's own or one an inner
+     * sandbox handed in, and init has every sandbox's calls to serve.
+     * A line that cannot be written now is dropped. */
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLOUT)) return;
     if (write(fd, buf, n + 1) < 0) return;
 }
 
@@ -546,6 +563,66 @@ struct mount_attr_args {
 #define ATTR_NOSUID 0x02
 #define AT_RECURSIVE_FLAG 0x8000
 
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x2000
+#endif
+
+/* open(2) with rules for how the path may resolve: see openat2(2). */
+static int open_resolving(int dirfd, const char *path, int flags, unsigned long long resolve)
+{
+    struct open_how how;
+
+    memset(&how, 0, sizeof(how));
+    how.flags = flags;
+    how.resolve = resolve;
+    return syscall(SYS_openat2, dirfd, path, &how, sizeof(how));
+}
+
+/* Whether something is mounted at this very path. A kernel that does
+ * not say (before 5.8) reads as no. */
+static int is_mount_root(const char *path)
+{
+    struct statx sx;
+
+    if (statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, 0, &sx) < 0) return 0;
+    return (sx.stx_attributes_mask & sx.stx_attributes & STATX_ATTR_MOUNT_ROOT) != 0;
+}
+
+/* Called before something is mounted at DST, a path in the staged root.
+ * A mount sits on one directory entry and moves with it: where DST is
+ * deep inside a tree the command can write, renaming a directory on the
+ * way down would carry the mount off and leave the path free for
+ * content of the command's own, with a --hide or --ro inside --rw no
+ * longer where the user put it. A directory something is mounted on
+ * cannot be renamed or removed, so every directory on the way that
+ * belongs to a bound tree gets a mount of itself. Those of the staged
+ * root need none: it is read-only in the end. Nor does /proc, where
+ * nothing can be renamed, and where a mount on a directory that is not
+ * empty would make the kernel refuse a sandbox inside its own /proc. */
+static void pin_parents(const char *dst)
+{
+    char buf[STAGED_MAX];
+    struct stat st;
+    char *p;
+
+    if (strncmp(dst, STAGE "/proc/", strlen(STAGE "/proc/")) == 0) return;
+    snprintf(buf, sizeof(buf), "%s", dst);
+    for (p = buf + strlen(STAGE) + 1; *p != '\0'; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (lstat(buf, &st) < 0 || !S_ISDIR(st.st_mode)) return;
+        if (st.st_dev != stage_dev && !is_mount_root(buf)) {
+            /* Recursive for the reason given at bind_path. The copy
+             * has the flags of the mount it is a part of. */
+            if (mount(buf, buf, NULL, MS_BIND | MS_REC, NULL) < 0) die("pin %s", buf + strlen(STAGE));
+        }
+        *p = '/';
+    }
+}
+
 /* Bind src onto dst recursively, then set flags on the whole subtree.
  * Recursive is required: inside a user namespace the kernel refuses a
  * plain bind of a directory that has locked submounts under it. */
@@ -588,14 +665,20 @@ static void add_system_dir(const char *dir)
 
 /* Cover a path that is visible in the staged root with an empty
  * read-only directory or an empty file. A path that is not visible
- * needs nothing. */
+ * needs nothing; one that cannot be looked at ends sand. */
 static void hide_path(const char *path)
 {
     char dst[STAGED_MAX];
     struct stat st;
 
     snprintf(dst, sizeof(dst), STAGE "%s", path);
-    if (stat(dst, &st) < 0) return;
+    if (stat(dst, &st) < 0) {
+        /* Not there, or where the command cannot get either. Any
+         * other failure would leave shown what was to be hidden. */
+        if (errno == ENOENT || errno == ENOTDIR || errno == EACCES) return;
+        die("hide %s", path);
+    }
+    pin_parents(dst);
     if (S_ISDIR(st.st_mode)) {
         if (mount("tmpfs", dst, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "mode=755") < 0) die("hide %s", path);
         return;
@@ -635,6 +718,7 @@ static void add_bind(const struct bind *b)
         if (fd < 0) die("create %s", dst);
         close(fd);
     }
+    pin_parents(dst);
     bind_path(src, dst, b->read_only);
 
     /* The link the user named, pointing at the target just bound. An
@@ -651,16 +735,29 @@ static void add_bind(const struct bind *b)
 }
 
 /* Put TEXT in place of a file that is visible in the staged root. A
- * path that is missing there, or is a link, is left as it is. */
+ * path that is missing there is left as it is. One that is a link
+ * (--ro /etc on a host that keeps /etc/hostname as one) is followed as
+ * the command would follow it, inside the staged root, and the file it
+ * leads to is covered; a link that leads nowhere there shows nothing. */
 static void cover_file(const char *path, const char *text)
 {
     char dst[STAGED_MAX];
+    char link[64];
     char cover[64];
     struct stat st;
+    ssize_t n;
     int fd;
 
-    snprintf(dst, sizeof(dst), STAGE "%s", path);
-    if (lstat(dst, &st) < 0 || !S_ISREG(st.st_mode)) return;
+    fd = open_resolving(stage_fd, path + 1, O_PATH | O_CLOEXEC, RESOLVE_IN_ROOT);
+    if (fd < 0) return;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    n = readlink(link, dst, sizeof(dst) - 1);
+    if (fstat(fd, &st) < 0 || n < 0) die("look at %s", path);
+    close(fd);
+    dst[n] = '\0';
+    if (!S_ISREG(st.st_mode)) return;
+    if (strncmp(dst, STAGE "/", strlen(STAGE) + 1) != 0) die("%s is outside the sandbox", path);
+    pin_parents(dst);
     snprintf(cover, sizeof(cover), "/proc/self/fd/%d/%d", spare_fd, spare_count++);
     fd = open(cover, O_WRONLY | O_CREAT | O_EXCL, 0444);
     if (fd < 0) die("create a file for %s", path);
@@ -881,6 +978,9 @@ static void hide_identity(void)
     hide_path("/proc/cmdline");
     hide_path("/proc/sys/kernel/random/boot_id");
     hide_path("/proc/bus");
+    /* The kernel's keys, listed with the uid they belong to. */
+    hide_path("/proc/keys");
+    hide_path("/proc/key-users");
 }
 
 static void add_dev(void)
@@ -914,20 +1014,30 @@ static void add_dev(void)
     make_dirs(STAGE "/dev/pts");
     if (mount("devpts", STAGE "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0) die("mount /dev/pts");
     if (symlink("pts/ptmx", STAGE "/dev/ptmx") < 0) die("symlink /dev/ptmx");
+
+    /* Nothing more is to appear in /dev, and none of the names above
+     * is to be swapped for another. What is mounted inside, the
+     * devices, shm and pts, stays as it is. */
+    if (mount(NULL, STAGE "/dev", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, NULL) < 0) die("remount /dev read-only");
 }
 
 /* Runs as pid 1 inside the new namespaces, before the shell starts. */
 static void build_root(const char *cwd)
 {
     const char **dir;
+    struct stat st;
     int i;
     int fd;
 
     /* Opened here, inside the new mount namespace: the kernel refuses to
      * bind from an fd that belongs to another namespace. */
+    /* The paths were resolved when the flags were read and hold no
+     * link; one that has become a link since, put there by something
+     * that can write to the directory, is not followed to wherever it
+     * points. */
     for (i = 0; i < bind_count; i++) {
         if (binds[i].hide) continue;
-        binds[i].fd = open(binds[i].path, O_PATH);
+        binds[i].fd = open_resolving(AT_FDCWD, binds[i].path, O_PATH | O_CLOEXEC, RESOLVE_NO_SYMLINKS);
         if (binds[i].fd < 0) die("open %s", binds[i].path);
     }
 
@@ -941,6 +1051,9 @@ static void build_root(const char *cwd)
     snprintf(empty_file, sizeof(empty_file), "/proc/self/fd/%d/empty", spare_fd);
 
     if (mount("tmpfs", STAGE, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755") < 0) die("mount staging root");
+    stage_fd = open(STAGE, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (stage_fd < 0 || fstat(stage_fd, &st) < 0) die("open staging root");
+    stage_dev = st.st_dev;
 
     make_dirs(STAGE "/tmp");
     if (mount("tmpfs", STAGE "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") < 0) die("mount /tmp");
@@ -968,6 +1081,7 @@ static void build_root(const char *cwd)
     /* After the user's paths: these win over a bind of the same file. */
     if (anonymous) hide_identity();
     close(spare_fd);
+    close(stage_fd);
 
     /* Swap the staged tree in as root and drop the old one. */
     make_dirs(STAGE "/oldroot");
@@ -1088,8 +1202,9 @@ static int wait_for_init(pid_t init)
             die("poll");
         }
         if (fds[0].revents & POLLIN) {
-            if (read(stop_pipe[0], &sig, 1) == 1) relay_stop(sig, init);
-            else fds[0].fd = -1;
+            /* Only ever a stop: the byte comes from inside. */
+            if (read(stop_pipe[0], &sig, 1) != 1) fds[0].fd = -1;
+            else if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) relay_stop(sig, init);
         }
         if (fds[1].revents & POLLIN) break;
     }
@@ -1142,6 +1257,89 @@ static int exit_status(int status)
 
 /* Hand a syscall to init. */
 #define TRAP(nr) JEQ(nr, 0, 1), NOTIFY
+
+/* The syscall numbers of the 32-bit ABI the kernel also serves, which
+ * a 64-bit program can use as well (int 0x80). */
+#if defined(__x86_64__)
+#define COMPAT_ARCH AUDIT_ARCH_I386
+#define COMPAT_ADD_KEY 286
+#define COMPAT_REQUEST_KEY 287
+#define COMPAT_KEYCTL 288
+#define COMPAT_IOCTL 54
+#else
+#define COMPAT_ARCH AUDIT_ARCH_ARM
+#define COMPAT_ADD_KEY 309
+#define COMPAT_REQUEST_KEY 310
+#define COMPAT_KEYCTL 311
+#define COMPAT_IOCTL 54
+#endif
+
+#ifndef TIOCLINUX
+#define TIOCLINUX 0x541C
+#endif
+
+/* With the syscall number loaded: refuse the calls named in the note at
+ * install_guard and allow the rest. Eleven instructions that end the
+ * program; the jumps count from each line. Only the low half of the
+ * ioctl request is compared, as the kernel only reads that much. */
+#define GUARD(keyctl, add_key, request_key, ioctl_nr) \
+    JEQ(keyctl, 2, 0), \
+    JEQ(add_key, 1, 0), \
+    JEQ(request_key, 0, 1), \
+    REFUSE(ENOSYS), \
+    JEQ(ioctl_nr, 0, 5), \
+    LOAD(args[1]), \
+    JEQ(TIOCSTI, 2, 0), \
+    JEQ(TIOCLINUX, 1, 0), \
+    JEQ(TIOCSETD, 0, 1), \
+    REFUSE(EPERM), \
+    ALLOW
+
+/* Installed in every command right before exec, rules or not: the two
+ * ways out of a sandbox that are neither a file nor an address.
+ *
+ * The kernel's keyrings are not part of any namespace sand makes. The
+ * command would find the user's session and user keyrings, with their
+ * keys (Kerberos tickets, keys of encrypted directories and network
+ * shares), to read, change and add to. The three calls that reach them
+ * are absent: "no such call" is what a program sees on a kernel built
+ * without keys, and it carries on.
+ *
+ * The terminal is the user's own, shared so that the command can be
+ * used and stopped like any other. TIOCSTI puts characters into its
+ * input as if typed, which the shell would run once sand has exited,
+ * and TIOCLINUX pastes on a console; TIOCSETD swaps the line
+ * discipline under the user. Newer kernels refuse the first two by
+ * default; this does not depend on how the kernel was set up.
+ *
+ * x32 is a third ABI on x86_64, with numbers of its own and next to no
+ * users; all of it is absent, as on most kernels. */
+static void install_guard(void)
+{
+    struct sock_filter filter[] = {
+        LOAD(arch),
+#if defined(__x86_64__)
+        JEQ(SAND_ARCH, 0, 14),
+        LOAD(nr),
+        JGE(X32_SYSCALL_BIT, 0, 1),
+        REFUSE(ENOSYS),
+#else
+        JEQ(SAND_ARCH, 0, 12),
+        LOAD(nr),
+#endif
+        GUARD(__NR_keyctl, __NR_add_key, __NR_request_key, __NR_ioctl),
+
+        JEQ(COMPAT_ARCH, 1, 0),
+        KILL,
+        LOAD(nr),
+        GUARD(COMPAT_KEYCTL, COMPAT_ADD_KEY, COMPAT_REQUEST_KEY, COMPAT_IOCTL),
+    };
+    struct sock_fprog prog;
+
+    prog.len = sizeof(filter) / sizeof(filter[0]);
+    prog.filter = filter;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0) die("seccomp");
+}
 
 /* Installed in the command right before exec. The calls that carry an
  * address are handed to init. Of the rest, only what the broker can
@@ -1789,7 +1987,9 @@ static int ip_parts(const struct sockaddr_storage *ss, socklen_t len, int src, i
         *family = AF_INET;
         *addr = (const unsigned char *)&in4->sin_addr;
         *port = ntohs(in4->sin_port);
-    } else if (ss->ss_family == AF_INET6 && len >= sizeof(*in6)) {
+    } else if (ss->ss_family == AF_INET6 && len >= offsetof(struct sockaddr_in6, sin6_scope_id)) {
+        /* The kernel takes an address without the scope id, and so
+         * must this: what it would act on has to be judged. */
         in6 = (const struct sockaddr_in6 *)ss;
         *family = AF_INET6;
         *addr = in6->sin6_addr.s6_addr;
@@ -1829,13 +2029,18 @@ static int resolver_of(const struct sockaddr_storage *ss, socklen_t len)
 /* The layer whose forwarder carries the lookups of a call from layer
  * LI through nameserver NS: the nearest one, from the inside out, that
  * has one. Only a layer with name rules or in learn mode does, and the
- * layers passed over have nothing to read in a lookup. -1 for none. */
+ * layers passed over have nothing to read in a lookup. -1 for none:
+ * the lookup then goes to the nameserver itself, if the rules let it. */
 static int forwarder_of(int li, int ns)
 {
     int i;
 
     for (i = li; i >= 0; i = layers[i].parent) {
         if (layers[i].forward[ns].udp >= 0) return i;
+        /* One that should have a forwarder and could not open it: the
+         * forwarder of a layer further out would judge the lookups by
+         * that layer's rules alone. */
+        if (has_name_rules(&layers[i]) || layers[i].learn_mode) return -1;
     }
     return -1;
 }
@@ -2017,10 +2222,12 @@ static int other_forwarder(int li, int family, const unsigned char *addr, int po
  * what such a socket names is inside that namespace, which nothing in
  * the sandbox can join to the host's. A layer in learn mode
  * allows everything and logs it. Otherwise a layer's default is allow,
- * or deny as soon as any --allow exists for that direction. Anything
- * that is not an IPv4 or IPv6 address of full length is left to the
- * kernel, which judges the very bytes copied here and rejects them
- * (except AF_UNSPEC, which disconnects). */
+ * or deny as soon as any --allow exists for that direction. What is
+ * not an IPv4 or IPv6 address the kernel would act on is refused, with
+ * two exceptions that reach nothing: AF_UNSPEC in a connect, which
+ * dissolves the connection, and in a send on an IPv6 socket, which the
+ * kernel reads as no address at all. (On an IPv4 socket AF_UNSPEC means
+ * IPv4 to the kernel; see plain_family.) */
 static int ip_allowed(const struct request *req, const struct sockaddr_storage *ss, socklen_t len, int src)
 {
     const unsigned char *addr;
@@ -2034,7 +2241,11 @@ static int ip_allowed(const struct request *req, const struct sockaddr_storage *
     int i;
     struct report rep;
 
-    if (!ip_parts(ss, len, src, &family, &addr, &match, &port)) return 1;
+    if (!ip_parts(ss, len, src, &family, &addr, &match, &port)) {
+        if (ss->ss_family != AF_UNSPEC) return 0;
+        if (req->notif.data.nr == __NR_connect) return 1;
+        return !src && req->domain == AF_INET6;
+    }
     if (!src && !req->foreign && other_forwarder(req->layer, family, match, port)) {
         logline(&layers[req->layer], "blocked connection to the forwarder of another sandbox");
         return 0;
@@ -2070,14 +2281,23 @@ static int unix_allowed(int li, const struct sockaddr_storage *ss, socklen_t len
 {
     const struct sockaddr_un *un = (const struct sockaddr_un *)ss;
     size_t head = offsetof(struct sockaddr_un, sun_path);
+    char name[sizeof(un->sun_path)];
+    unsigned char c;
     int n;
+    int i;
 
     if (ss->ss_family != AF_UNIX) return 1;
     if (len <= head) return 1;
     if (un->sun_path[0] != '\0') return 1;
     n = len - head - 1;
     if (n > (int)sizeof(un->sun_path) - 1) n = sizeof(un->sun_path) - 1;
-    logline(&layers[li], "blocked %s abstract socket @%.*s", src ? "bind to" : "connection to", n, un->sun_path + 1);
+    /* The name is the command's, any bytes at all, and the log is read
+     * on a terminal: nothing but printable characters goes there. */
+    for (i = 0; i < n; i++) {
+        c = un->sun_path[1 + i];
+        name[i] = c > 0x20 && c < 0x7f ? c : '?';
+    }
+    logline(&layers[li], "blocked %s abstract socket @%.*s", src ? "bind to" : "connection to", n, name);
     return 0;
 }
 
@@ -2170,6 +2390,15 @@ static socklen_t redirect_lookup(const struct request *req, struct sockaddr_stor
     return len;
 }
 
+/* The kernel reads AF_UNSPEC in a bind or a send on an IPv4 socket as
+ * AF_INET and acts on the address and port that follow. Written out
+ * here, so that the rules, the nameserver checks and the kernel all
+ * read the same thing. Not for connect, where it means disconnect. */
+static void plain_family(const struct request *req, struct sockaddr_storage *ss, socklen_t len)
+{
+    if (req->domain == AF_INET && ss->ss_family == AF_UNSPEC && len >= sizeof(struct sockaddr_in)) ss->ss_family = AF_INET;
+}
+
 static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *resp)
 {
     struct sockaddr_storage ss;
@@ -2188,6 +2417,7 @@ static void do_connect_or_bind(struct request *req, struct seccomp_notif_resp *r
         resp->error = -ESRCH;
         return;
     }
+    if (is_bind) plain_family(req, &ss, len);
     if (!address_allowed(req, &ss, len, is_bind)) {
         resp->error = blocked_error(req, is_bind);
         return;
@@ -2238,33 +2468,51 @@ static void do_listen(struct request *req, struct seccomp_notif_resp *resp)
 /* Control data copied from the command, made sendable from here. The
  * descriptors of SCM_RIGHTS are the command's: a copy of each is taken
  * and put in its place, and listed in taken for closing afterwards.
- * Returns how many, or -errno. */
+ * Returns how many, or -errno with none left open. */
 static int translate_control(struct request *req, struct msghdr *mh, int *taken)
 {
     struct cmsghdr *cm;
     unsigned char *end = (unsigned char *)mh->msg_control + mh->msg_controllen;
     int *fds;
-    unsigned int count;
-    unsigned int i;
+    size_t count;
+    size_t i;
     int n = 0;
+    int copy;
+    int error = 0;
 
     for (cm = CMSG_FIRSTHDR(mh); cm != NULL; cm = CMSG_NXTHDR(mh, cm)) {
-        if (cm->cmsg_len < CMSG_LEN(0)) return -EINVAL;
-        if ((unsigned char *)cm + cm->cmsg_len > end) return -EINVAL;
+        /* As sizes, not as pointers: the length is the command's and
+         * added to a pointer it can wrap to below the end. */
+        if (cm->cmsg_len < CMSG_LEN(0) || cm->cmsg_len > (size_t)(end - (unsigned char *)cm)) {
+            error = -EINVAL;
+            break;
+        }
         if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
-        if (req->domain != AF_UNIX) return -EOPNOTSUPP;
+        if (req->domain != AF_UNIX) {
+            error = -EOPNOTSUPP;
+            break;
+        }
         fds = (int *)CMSG_DATA(cm);
         count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (i = 0; i < count; i++) {
-            if (n == MAX_FDS) return -EINVAL;
-            if (req->pidfd >= 0) taken[n] = syscall(SYS_pidfd_getfd, req->pidfd, fds[i], 0);
-            else taken[n] = take_fd(req->notif.pid, fds[i]);
-            if (taken[n] < 0) return -EBADF;
-            fds[i] = taken[n];
-            n++;
+        for (i = 0; i < count && error == 0; i++) {
+            if (n == MAX_FDS) {
+                error = -EINVAL;
+                break;
+            }
+            if (req->pidfd >= 0) copy = syscall(SYS_pidfd_getfd, req->pidfd, fds[i], 0);
+            else copy = take_fd(req->notif.pid, fds[i]);
+            if (copy < 0) {
+                error = -EBADF;
+                break;
+            }
+            fds[i] = copy;
+            taken[n++] = copy;
         }
+        if (error != 0) break;
     }
-    return n;
+    if (error == 0) return n;
+    while (n > 0) close(taken[--n]);
+    return error;
 }
 
 /* In a worker: put the command's query to the forwarder and wait for
@@ -2362,7 +2610,10 @@ static long send_pieces(struct request *req, const struct iovec *remote_iov, int
     long r;
     int i;
 
+    /* Each length on its own first: they are the command's, and two
+     * that add up past the end of size_t would pass as a small sum. */
     for (i = 0; i < count; i++) {
+        if (remote_iov[i].iov_len > MAX_SEND) return -EMSGSIZE;
         total += remote_iov[i].iov_len;
         if (total > MAX_SEND) return -EMSGSIZE;
     }
@@ -2386,6 +2637,7 @@ static long send_pieces(struct request *req, const struct iovec *remote_iov, int
             free(buf);
             return -EFAULT;
         }
+        plain_family(req, &ss, name_len);
         mh.msg_name = &ss;
         mh.msg_namelen = name_len;
     }
@@ -3293,9 +3545,14 @@ static void take_layer(struct request *req, struct seccomp_notif_resp *resp)
     if (l->netns == 0) goto refuse;
     error = -EXDEV;
     if (l->netns != own_netns && (has_name_rules(l) || w.learn != 0)) goto refuse;
+    error = -EINVAL;
+    if (w.log_pid <= 0) goto refuse;
     error = -ESRCH;
     l->pidfd = syscall(SYS_pidfd_open, pid, 0);
     if (l->pidfd < 0) goto refuse;
+    /* Everything above went by the pid's number: it must still be the
+     * caller's, or the layer would be tied to some other process. */
+    if (!request_valid(req)) goto refuse;
     l->learn_mode = w.learn != 0;
     l->log_fd = take_fd(pid, w.log_fd);
     l->log_pid = w.log_pid;
@@ -3309,8 +3566,9 @@ static void take_layer(struct request *req, struct seccomp_notif_resp *resp)
     return;
 
 refuse:
+    /* The layer does not hold nsfd before it is taken. */
     if (l != NULL) free_layer(l);
-    else if (nsfd >= 0) close(nsfd);
+    if (nsfd >= 0) close(nsfd);
     resp->error = error;
 }
 
@@ -3596,6 +3854,7 @@ static void run_command(void)
     if (prctl(PR_SET_DUMPABLE, 1) < 0) die("prctl");
     own_user_namespace(0, 0);
 
+    install_guard();
     if (filtered() && !delegated) {
         /* Tell init the listener's fd number, wait until it has taken a
          * copy, then drop ours so the command never holds it. */
@@ -3657,6 +3916,12 @@ static int run_init(const char *cwd)
     /* Out of the command's reach, see the note at the top: with this
      * the same uid is not enough to ptrace init or open its /proc files. */
     if (prctl(PR_SET_DUMPABLE, 0) < 0) die("prctl");
+
+    /* An empty session keyring in place of the user's. The command
+     * cannot make the calls that would use either (see install_guard);
+     * this is so that the user's is not even what it holds. A kernel
+     * without keys has nothing to replace. */
+    syscall(SYS_keyctl, 1 /* KEYCTL_JOIN_SESSION_KEYRING */, NULL);
 
     /* Own process group, holding the terminal if sand did: see the
      * terminal note at the top. Done before the command exists so it
@@ -3728,6 +3993,10 @@ static void enter_namespaces(void)
     /* Renamed here, in the outer namespace: the command's uid_map then
      * shows the new id on both sides. */
     own_user_namespace(flags, anonymous);
+    /* /proc/self/cgroup then reads "/" in place of the host's path,
+     * which on a desktop holds the user's id and the name of the
+     * session. A kernel without cgroups has nothing to show. */
+    if (unshare(CLONE_NEWCGROUP) < 0 && errno != EINVAL && errno != ENOSYS) die("unshare cgroup namespace");
 }
 
 /* A leading ~ stands for the home directory, for paths written in a
@@ -4237,6 +4506,32 @@ static void usage(void)
     exit(2);
 }
 
+/* Descriptors sand was started with, beyond the usual three, reach the
+ * command: that is how a file or a pipe is handed to it on purpose
+ * (sand cmd 3<file). A directory is a way around the whole sandbox,
+ * every file below it and above it within reach of openat, and a
+ * socket a line to whatever is at its other end; programs that start
+ * others leak both without meaning to. Those are closed at exec, like
+ * anything else that is not a file, a pipe or a terminal-like device. */
+static void close_stray_descriptors(void)
+{
+    struct dirent *entry;
+    struct stat st;
+    DIR *dir = opendir("/proc/self/fd");
+    int fd;
+
+    if (dir == NULL) die("open /proc/self/fd");
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        fd = atoi(entry->d_name);
+        if (fd < 3 || fd == dirfd(dir)) continue;
+        if (fstat(fd, &st) < 0) continue;
+        if (S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode)) continue;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) die("close descriptor %d at exec", fd);
+    }
+    closedir(dir);
+}
+
 int main(int argc, char **argv)
 {
     char cwd[PATH_MAX];
@@ -4245,6 +4540,7 @@ int main(int argc, char **argv)
     int i;
     const char *name;
 
+    close_stray_descriptors();
     if (getcwd(cwd, sizeof(cwd)) == NULL) die("getcwd");
     if (strcmp(cwd, "/") == 0) fail("refusing to sandbox the root directory");
     add_path(cwd, 1, 0);

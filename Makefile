@@ -1,5 +1,10 @@
 CC      = cc
 CFLAGS  = -std=c11 -Wall -Wextra -O2
+# What most distributions' compilers do anyway, said here so that the
+# build does not depend on it: a position-independent binary with
+# read-only relocations, stack protectors and checked libc calls.
+HARDEN  = -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -fPIE
+LDFLAGS = -pie -Wl,-z,relro,-z,now,-z,noexecstack
 PREFIX ?= /usr/local
 BINDIR  = $(DESTDIR)$(PREFIX)/bin
 COMPDIR = $(DESTDIR)$(PREFIX)/share/bash-completion/completions
@@ -7,7 +12,7 @@ COMPDIR = $(DESTDIR)$(PREFIX)/share/bash-completion/completions
 all: sand
 
 sand: sand.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(HARDEN) $(LDFLAGS) -o $@ $<
 
 install: all
 	install -D -m 755 sand $(BINDIR)/sand

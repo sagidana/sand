@@ -1021,6 +1021,36 @@ static void add_dev(void)
     if (mount(NULL, STAGE "/dev", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, NULL) < 0) die("remount /dev read-only");
 }
 
+/* Whether something will be mounted inside the command's /proc: the
+ * covers of --identity none, or a path of the user's. */
+static int proc_gets_covered(void)
+{
+    int i;
+
+    if (anonymous) return 1;
+    for (i = 0; i < bind_count; i++) {
+        if (strncmp(binds[i].dst, "/proc/", 6) == 0) return 1;
+        if (binds[i].link != NULL && strncmp(binds[i].link, "/proc/", 6) == 0) return 1;
+    }
+    return 0;
+}
+
+/* A second /proc that nothing is mounted in, for the kernel alone: it
+ * lets a namespace mount a /proc of its own only if it already has a
+ * whole one, and a sandbox inside this one, which mounts its own, is a
+ * namespace like any other. This one goes under the directory /tmp is
+ * mounted on next, where no path leads, and counts all the same. The
+ * flags are those of the command's /proc: the kernel compares them.
+ *
+ * The price: a command that makes a namespace of its own can mount a
+ * /proc too, and read there what is covered in this one. See the
+ * README. */
+static void add_spare_proc(void)
+{
+    make_dirs(STAGE "/tmp/proc");
+    if (mount("proc", STAGE "/tmp/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) die("mount the spare /proc");
+}
+
 /* Runs as pid 1 inside the new namespaces, before the shell starts. */
 static void build_root(const char *cwd)
 {
@@ -1056,6 +1086,7 @@ static void build_root(const char *cwd)
     stage_dev = st.st_dev;
 
     make_dirs(STAGE "/tmp");
+    if (proc_gets_covered()) add_spare_proc();
     if (mount("tmpfs", STAGE "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") < 0) die("mount /tmp");
 
     make_dirs(STAGE "/proc");

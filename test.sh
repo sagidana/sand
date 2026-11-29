@@ -1199,6 +1199,16 @@ expect "sand inside sand" 0 "inner" \
     --ro "$SAND" "$SAND" echo inner
 expect "inner cannot widen" 1 "*Read-only file system" \
     --ro "$SAND" "$SAND" --rw . sh -c 'touch x'
+# The kernel lets a namespace mount /proc only if it has a whole one:
+# these need the spare one, except on WSL2, which has its own.
+expect "sand inside --identity none" 0 "inner" \
+    --identity none --ro "$SAND" "$SAND" echo inner
+expect "--identity none inside --identity none" 0 "user" \
+    --identity none --ro "$SAND" "$SAND" --identity none id -un
+expect "sand inside a sandbox with a path hidden in /proc" 0 "inner" \
+    --hide /proc/version --ro "$SAND" "$SAND" echo inner
+expect "the spare /proc is out of reach, the covers in place" 0 "0 0" \
+    --identity none sh -c 'echo $(ls -d /tmp/proc 2>/dev/null | wc -l) $(wc -c < /proc/cmdline)'
 
 # --- terminal ---------------------------------------------------------
 # Drives an interactive bash on a pseudo-terminal. Steps: ">TEXT" types

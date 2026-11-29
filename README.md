@@ -252,12 +252,14 @@ itself: processor, kernel version, installed software. With `--net
 host` the interfaces and their addresses are the host's, and the
 other end sees the address you come from.
 
-On WSL2 the empty `/proc` files do not hold against a command that
-looks for them: a namespace of its own lets it mount a second `/proc`
-or a `/sys`, with the kernel command line, the boot id and the ids of
-the disks. Elsewhere the kernel refuses that mount to a sandbox whose
-own `/proc` is partly covered; WSL2 keeps complete ones outside the
-root, which is all the kernel asks for.
+The empty `/proc` files stop a command that reads them, not one that
+goes looking: a namespace of its own lets it mount a second `/proc`,
+with the kernel command line, the boot id, the devices and the keys.
+The kernel refuses that mount to a sandbox whose own `/proc` is partly
+covered, and it would refuse a `sand` inside in the same breath, which
+mounts a `/proc` for its own processes. So that sandboxes nest, `sand`
+keeps a complete `/proc` where no path leads, which is all the kernel
+asks for.
 
 `--identity host` after it, on the command line or in a later profile
 line, turns it off again. The profile `anon` is this one flag.

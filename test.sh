@@ -1075,6 +1075,8 @@ expect "the root and the system directories are read-only" 0 "none" \
     sh -c 'touch /x /etc/x /usr/x /bin/x 2>/dev/null; ls /x /etc/x /usr/x /bin/x 2>/dev/null; echo none'
 expect "/dev takes no new names" 0 "*Read-only file system*Read-only file system*works" \
     sh -c 'touch /dev/x 2>&1; ln -sf /tmp/fake /dev/ptmx 2>&1; echo x > /dev/null && touch /dev/shm/x && echo works'
+expect "a device named with --rw is there, and /dev still takes no names" 0 "*Read-only file system*there" \
+    --rw /dev/full sh -c 'touch /dev/x 2>&1; test -c /dev/full && echo there'
 expect "/dev holds what sand put there" 0 "fd null ptmx pts random shm stderr stdin stdout tty urandom zero" \
     sh -c 'echo $(ls /dev)'
 expect "there is no /sys" 2 "*No such file*" \

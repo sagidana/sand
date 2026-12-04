@@ -156,6 +156,8 @@ static char empty_file[64];
  * the root. */
 static dev_t stage_dev = 0;
 static int stage_fd = -1;
+/* The /dev sand builds, open until it is made read-only. */
+static int dev_fd = -1;
 
 #define MAX_BINDS 64
 
@@ -1015,10 +1017,25 @@ static void add_dev(void)
     if (mount("devpts", STAGE "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0) die("mount /dev/pts");
     if (symlink("pts/ptmx", STAGE "/dev/ptmx") < 0) die("symlink /dev/ptmx");
 
-    /* Nothing more is to appear in /dev, and none of the names above
-     * is to be swapped for another. What is mounted inside, the
-     * devices, shm and pts, stays as it is. */
-    if (mount(NULL, STAGE "/dev", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, NULL) < 0) die("remount /dev read-only");
+    /* Held for seal_dev: a --rw /dev/NAME still needs its mount point
+     * made here. */
+    dev_fd = open(STAGE "/dev", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dev_fd < 0) die("open /dev");
+}
+
+/* Called once the user's paths are in. Nothing more is to appear in
+ * /dev, and none of the names in it is to be swapped for another. What
+ * is mounted inside, the devices, shm, pts and any device the user
+ * named, stays as it is. By descriptor: a --rw /dev of the user's
+ * would be what the path names by now. */
+static void seal_dev(void)
+{
+    struct mount_attr_args attr;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.attr_set = ATTR_RDONLY;
+    if (syscall(SYS_mount_setattr, dev_fd, "", AT_EMPTY_PATH, &attr, sizeof(attr)) < 0) die("make /dev read-only");
+    close(dev_fd);
 }
 
 /* Whether something will be mounted inside the command's /proc: the
@@ -1111,6 +1128,7 @@ static void build_root(const char *cwd)
     }
     /* After the user's paths: these win over a bind of the same file. */
     if (anonymous) hide_identity();
+    seal_dev();
     close(spare_fd);
     close(stage_fd);
 
